@@ -40,6 +40,28 @@ services:
       - seaweedfs
     restart: unless-stopped
 
+  serving:
+    build:
+      context: .
+      dockerfile: Dockerfile.serving
+    container_name: mlops-serving
+    ports:
+      - "8000:8000"
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_S3_ENDPOINT_URL: http://seaweedfs:8333
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: secret
+      AWS_DEFAULT_REGION: us-east-1
+      MLFLOW_MODEL_NAME: BreastCancerRandomForest
+      MLFLOW_MODEL_ALIAS: champion
+      MODEL_LOCAL_PATH: /app/models/random_forest.joblib
+      ALLOW_LOCAL_MODEL_FALLBACK: "true"
+    depends_on:
+      - seaweedfs
+      - mlflow
+    restart: unless-stopped
+
 volumes:
   seaweedfs_data:
   mlflow_data:

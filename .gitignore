@@ -3,5 +3,9 @@ venv/
 env/
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.env
+pipeline.log
+mlruns/
 .vscode/
 .idea/

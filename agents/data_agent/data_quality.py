@@ -9,7 +9,7 @@ from pathlib import Path
 
 class DataQuality:
 
-    def __init__(self, file_path, target_columns=None):
+    def __init__(self, file_path, target_columns=None, output_dir=None):
 
         self.file_path = Path(file_path)
 
@@ -20,6 +20,8 @@ class DataQuality:
             "target",
             "diagnosis"
         ]
+
+        self.output_dir = Path(output_dir) if output_dir else Path("data/processed")
 
         self.gx_validation_success = False
 
@@ -585,9 +587,9 @@ class DataQuality:
     # 12. SAUVEGARDE DES RESULTATS
     # --------------------------------------------------
 
-    def save_results(self):
+    def save_results(self, output_dir=None):
 
-        output_dir = Path("data/processed")
+        output_dir = Path(output_dir) if output_dir else self.output_dir
 
         output_dir.mkdir(parents=True, exist_ok=True)
 

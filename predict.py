@@ -1,11 +1,14 @@
 
-from pathlib import Path
 import joblib
 import pandas as pd
 
+from config import get_settings
+
+settings = get_settings()
+
 # Chemins des fichiers
-MODEL_PATH = Path("models/random_forest.joblib")
-DATA_PATH = Path("data/processed/breast_cancer_cleaned.csv")
+MODEL_PATH = settings.model_local_path
+DATA_PATH = settings.cleaned_data_path
 
 # Charger le modèle entraîné
 model = joblib.load(MODEL_PATH)
