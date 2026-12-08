@@ -1,0 +1,32 @@
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+pipeline.log
+mlruns/
+.vscode/
+.idea/
+
+# ==========================================
+# Frontend - Node.js
+# ==========================================
+node_modules/
+Frontend/node_modules/
+Frontend/dist/
+Frontend/.vite/
+
+# ==========================================
+# Tests et couverture
+# ==========================================
+.coverage
+htmlcov/
+coverage.xml
+
+# ==========================================
+# Environnements locaux
+# ==========================================
+.env.*
+!.env.example

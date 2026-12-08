@@ -1,0 +1,16 @@
+FROM python:3.12-slim
+
+WORKDIR /mlflow
+
+RUN pip install --no-cache-dir "mlflow[auth]==3.18.0" boto3
+
+COPY security/mlflow-basic-auth.ini /opt/mlflow-auth/basic-auth.ini
+COPY security/mlflow_alias_auth.py /opt/mlflow-auth/mlflow_alias_auth.py
+COPY scripts/bootstrap_mlflow_auth.py /usr/local/bin/bootstrap_mlflow_auth.py
+
+ENV MLFLOW_AUTH_CONFIG_PATH=/opt/mlflow-auth/basic-auth.ini
+ENV PYTHONPATH=/opt/mlflow-auth
+
+EXPOSE 5000
+
+CMD ["sh", "-c", "exec mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:////mlflow/mlflow.db --artifacts-destination \"s3://${MLFLOW_ARTIFACTS_BUCKET:-mlflow-artifacts}\" --allowed-hosts mlflow:5000,mlops-mlflow:5000,localhost:5000,127.0.0.1:5000 --app-name basic-auth"]

@@ -3,41 +3,151 @@ services:
   seaweedfs:
     image: chrislusf/seaweedfs:latest
     container_name: mlops-storage
-    command: mini -dir=/data
+    entrypoint: ["/bin/sh", "/usr/local/bin/seaweedfs-entrypoint.sh"]
+    command: []
     ports:
       - "8333:8333"
       - "9333:9333"
       - "8888:8888"
     environment:
-      AWS_ACCESS_KEY_ID: admin
-      AWS_SECRET_ACCESS_KEY: secret
-      S3_BUCKET: mlops-datasets
+      SEAWEEDFS_ADMIN_ACCESS_KEY_ID: ${SEAWEEDFS_ADMIN_ACCESS_KEY_ID:?Set SEAWEEDFS_ADMIN_ACCESS_KEY_ID in .env}
+      SEAWEEDFS_ADMIN_SECRET_ACCESS_KEY: ${SEAWEEDFS_ADMIN_SECRET_ACCESS_KEY:?Set SEAWEEDFS_ADMIN_SECRET_ACCESS_KEY in .env}
+      DATA_AGENT_AWS_ACCESS_KEY_ID: ${DATA_AGENT_AWS_ACCESS_KEY_ID:?Set DATA_AGENT_AWS_ACCESS_KEY_ID in .env}
+      DATA_AGENT_AWS_SECRET_ACCESS_KEY: ${DATA_AGENT_AWS_SECRET_ACCESS_KEY:?Set DATA_AGENT_AWS_SECRET_ACCESS_KEY in .env}
+      SERVING_AWS_ACCESS_KEY_ID: ${SERVING_AWS_ACCESS_KEY_ID:?Set SERVING_AWS_ACCESS_KEY_ID in .env}
+      SERVING_AWS_SECRET_ACCESS_KEY: ${SERVING_AWS_SECRET_ACCESS_KEY:?Set SERVING_AWS_SECRET_ACCESS_KEY in .env}
+      MLFLOW_S3_ACCESS_KEY_ID: ${MLFLOW_S3_ACCESS_KEY_ID:?Set MLFLOW_S3_ACCESS_KEY_ID in .env}
+      MLFLOW_S3_SECRET_ACCESS_KEY: ${MLFLOW_S3_SECRET_ACCESS_KEY:?Set MLFLOW_S3_SECRET_ACCESS_KEY in .env}
+      S3_BUCKET: ${S3_BUCKET:-mlops-datasets}
+      MLFLOW_ARTIFACTS_BUCKET: ${MLFLOW_ARTIFACTS_BUCKET:-mlflow-artifacts}
     volumes:
       - seaweedfs_data:/data
+      - ./security/seaweedfs-entrypoint.sh:/usr/local/bin/seaweedfs-entrypoint.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://localhost:8333/status || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
     restart: unless-stopped
 
   mlflow:
-    image: python:3.12-slim
+    build:
+      context: .
+      dockerfile: Dockerfile.mlflow
     container_name: mlops-mlflow
     working_dir: /mlflow
-    command: >
-      sh -c "pip install --no-cache-dir mlflow==3.18.0 boto3 &&
-      mlflow server
-      --host 0.0.0.0
-      --port 5000
-      --backend-store-uri sqlite:////mlflow/mlflow.db
-      --artifacts-destination s3://mlflow-artifacts"
     ports:
       - "5000:5000"
     environment:
       MLFLOW_S3_ENDPOINT_URL: http://seaweedfs:8333
-      AWS_ACCESS_KEY_ID: admin
-      AWS_SECRET_ACCESS_KEY: secret
-      AWS_DEFAULT_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${MLFLOW_S3_ACCESS_KEY_ID:?Set MLFLOW_S3_ACCESS_KEY_ID in .env}
+      AWS_SECRET_ACCESS_KEY: ${MLFLOW_S3_SECRET_ACCESS_KEY:?Set MLFLOW_S3_SECRET_ACCESS_KEY in .env}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+      S3_ENDPOINT_URL: http://seaweedfs:8333
+      MLFLOW_ARTIFACTS_BUCKET: ${MLFLOW_ARTIFACTS_BUCKET:-mlflow-artifacts}
+      AWS_RETRY_MODE: adaptive
+      AWS_MAX_ATTEMPTS: "10"
+      MLFLOW_SERVER_ALLOWED_HOSTS: mlflow:5000,mlops-mlflow:5000,localhost:5000,127.0.0.1:5000
+      MLFLOW_AUTH_ADMIN_USERNAME: ${MLFLOW_AUTH_ADMIN_USERNAME:-mlops-admin}
+      MLFLOW_AUTH_ADMIN_PASSWORD: ${MLFLOW_AUTH_ADMIN_PASSWORD:?Set MLFLOW_AUTH_ADMIN_PASSWORD in .env}
+      MLFLOW_FLASK_SERVER_SECRET_KEY: ${MLFLOW_FLASK_SERVER_SECRET_KEY:?Set MLFLOW_FLASK_SERVER_SECRET_KEY in .env}
+      MLFLOW_RELEASE_AGENT_USERNAME: ${RELEASE_AGENT_MLFLOW_USERNAME:-}
     volumes:
       - mlflow_data:/mlflow
     depends_on:
-      - seaweedfs
+      seaweedfs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=3)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    restart: unless-stopped
+
+  mlflow-auth-bootstrap:
+    build:
+      context: .
+      dockerfile: Dockerfile.mlflow
+    container_name: mlops-mlflow-auth-bootstrap
+    command: ["python", "/usr/local/bin/bootstrap_mlflow_auth.py"]
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_AUTH_ADMIN_USERNAME: ${MLFLOW_AUTH_ADMIN_USERNAME:-mlops-admin}
+      MLFLOW_AUTH_ADMIN_PASSWORD: ${MLFLOW_AUTH_ADMIN_PASSWORD:?Set MLFLOW_AUTH_ADMIN_PASSWORD in .env}
+      TRAINING_AGENT_MLFLOW_USERNAME: ${TRAINING_AGENT_MLFLOW_USERNAME:?Set TRAINING_AGENT_MLFLOW_USERNAME in .env}
+      TRAINING_AGENT_MLFLOW_PASSWORD: ${TRAINING_AGENT_MLFLOW_PASSWORD:?Set TRAINING_AGENT_MLFLOW_PASSWORD in .env}
+      VALIDATION_AGENT_MLFLOW_USERNAME: ${VALIDATION_AGENT_MLFLOW_USERNAME:?Set VALIDATION_AGENT_MLFLOW_USERNAME in .env}
+      VALIDATION_AGENT_MLFLOW_PASSWORD: ${VALIDATION_AGENT_MLFLOW_PASSWORD:?Set VALIDATION_AGENT_MLFLOW_PASSWORD in .env}
+      SERVING_MLFLOW_USERNAME: ${SERVING_MLFLOW_USERNAME:?Set SERVING_MLFLOW_USERNAME in .env}
+      SERVING_MLFLOW_PASSWORD: ${SERVING_MLFLOW_PASSWORD:?Set SERVING_MLFLOW_PASSWORD in .env}
+      RELEASE_AGENT_MLFLOW_USERNAME: ${RELEASE_AGENT_MLFLOW_USERNAME:?Set RELEASE_AGENT_MLFLOW_USERNAME in .env}
+      RELEASE_AGENT_MLFLOW_PASSWORD: ${RELEASE_AGENT_MLFLOW_PASSWORD:?Set RELEASE_AGENT_MLFLOW_PASSWORD in .env}
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    restart: "no"
+
+  serving:
+    build:
+      context: .
+      dockerfile: Dockerfile.serving
+    container_name: mlops-serving
+    ports:
+      - "8000:8000"
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_S3_ENDPOINT_URL: http://seaweedfs:8333
+      S3_ENDPOINT_URL: http://seaweedfs:8333
+      S3_BUCKET: ${S3_BUCKET:-mlops-datasets}
+      MLFLOW_ARTIFACTS_BUCKET: ${MLFLOW_ARTIFACTS_BUCKET:-mlflow-artifacts}
+      AWS_ACCESS_KEY_ID: ${SERVING_AWS_ACCESS_KEY_ID:?Set SERVING_AWS_ACCESS_KEY_ID in .env}
+      AWS_SECRET_ACCESS_KEY: ${SERVING_AWS_SECRET_ACCESS_KEY:?Set SERVING_AWS_SECRET_ACCESS_KEY in .env}
+      SERVING_AWS_ACCESS_KEY_ID: ${SERVING_AWS_ACCESS_KEY_ID:?Set SERVING_AWS_ACCESS_KEY_ID in .env}
+      SERVING_AWS_SECRET_ACCESS_KEY: ${SERVING_AWS_SECRET_ACCESS_KEY:?Set SERVING_AWS_SECRET_ACCESS_KEY in .env}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+      AWS_RETRY_MODE: adaptive
+      AWS_MAX_ATTEMPTS: "10"
+      MLFLOW_MODEL_NAME: ${MLFLOW_MODEL_NAME:-BreastCancerRandomForest}
+      MLFLOW_MODEL_ALIAS: ${MLFLOW_MODEL_ALIAS:-champion}
+      SERVING_MLFLOW_USERNAME: ${SERVING_MLFLOW_USERNAME:?Set SERVING_MLFLOW_USERNAME in .env}
+      SERVING_MLFLOW_PASSWORD: ${SERVING_MLFLOW_PASSWORD:?Set SERVING_MLFLOW_PASSWORD in .env}
+      RELEASE_AGENT_MLFLOW_USERNAME: ${RELEASE_AGENT_MLFLOW_USERNAME:?Set RELEASE_AGENT_MLFLOW_USERNAME in .env}
+      RELEASE_AGENT_MLFLOW_PASSWORD: ${RELEASE_AGENT_MLFLOW_PASSWORD:?Set RELEASE_AGENT_MLFLOW_PASSWORD in .env}
+      APPROVAL_API_TOKEN: ${APPROVAL_API_TOKEN:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      MODEL_LOCAL_PATH: /app/models/random_forest.joblib
+      HUMAN_APPROVAL_REQUIRED: ${HUMAN_APPROVAL_REQUIRED:-true}
+      ALLOW_LOCAL_MODEL_FALLBACK: ${ALLOW_LOCAL_MODEL_FALLBACK:-false}
+    volumes:
+      - ./reports:/app/reports
+      - ./data/processed:/app/data/processed:ro
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+      mlflow-auth-bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./Frontend
+      dockerfile: Dockerfile
+    container_name: mlops-frontend
+    ports:
+      - "3000:3000"
+    depends_on:
+      serving:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:
