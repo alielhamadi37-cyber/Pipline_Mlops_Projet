@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 import joblib
 import pandas as pd
 
-from config import Settings, get_settings
+from config import Settings, get_settings, mlflow_auth_context
 from serving.schemas import FEATURE_NAMES
 
 logger = logging.getLogger(__name__)
@@ -26,7 +26,7 @@ class LoadedModel:
 
 
 class ModelRegistryLoader:
-    """Charge le modèle depuis MLflow Model Registry avec fallback local optionnel."""
+    """Charge l'alias approuvé de MLflow, avec fallback local optionnel hors approbation."""
 
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or get_settings()
@@ -41,16 +41,17 @@ class ModelRegistryLoader:
 
     def _load_from_mlflow(self) -> LoadedModel:
         mlf = self._get_mlflow()
-        mlf.set_tracking_uri(self.settings.mlflow_tracking_uri)
+        with mlflow_auth_context(self.settings, "serving"):
+            mlf.set_tracking_uri(self.settings.mlflow_tracking_uri)
 
-        model_name = self.settings.mlflow_model_name
-        alias = self.settings.mlflow_model_alias
-        client = mlf.MlflowClient(tracking_uri=self.settings.mlflow_tracking_uri)
+            model_name = self.settings.mlflow_model_name
+            alias = self.settings.mlflow_model_alias
+            if not alias:
+                raise RuntimeError(
+                    "Aucun alias MLflow configuré; le chargement implicite d'une version est interdit."
+                )
+            client = mlf.MlflowClient(tracking_uri=self.settings.mlflow_tracking_uri)
 
-        version: Optional[str] = None
-        run_id: Optional[str] = None
-
-        if alias:
             try:
                 mv = client.get_model_version_by_alias(model_name, alias)
                 version = str(mv.version)
@@ -68,30 +69,14 @@ class ModelRegistryLoader:
                 )
             except Exception as alias_err:
                 logger.warning(
-                    "Chargement par alias '%s' impossible (%s). Tentative sur la dernière version...",
+                    "Chargement de l'alias MLflow '%s' impossible: %s",
                     alias,
                     alias_err,
                 )
-
-        # Fallback sur la version la plus récente dans le Registry
-        versions = client.search_model_versions(f"name='{model_name}'")
-        if not versions:
-            raise RuntimeError(
-                f"Aucune version trouvée dans MLflow Model Registry pour '{model_name}'."
-            )
-
-        latest = max(versions, key=lambda v: int(v.version))
-        uri = f"models:/{model_name}/{latest.version}"
-        model = mlf.sklearn.load_model(uri)
-        return LoadedModel(
-            model=model,
-            source="mlflow_registry",
-            model_name=model_name,
-            model_alias=alias,
-            version=str(latest.version),
-            run_id=latest.run_id,
-            uri=uri,
-        )
+                raise RuntimeError(
+                    f"Impossible de charger l'alias MLflow approuvé '{model_name}@{alias}'. "
+                    "Aucune autre version ne sera sélectionnée automatiquement."
+                ) from alias_err
 
     def _load_from_local(self) -> LoadedModel:
         local_path = Path(self.settings.model_local_path)
@@ -120,7 +105,10 @@ class ModelRegistryLoader:
             return loaded
         except Exception as mlflow_err:
             logger.warning("MLflow Model Registry indisponible : %s", mlflow_err)
-            if not self.settings.allow_local_model_fallback:
+            if (
+                not self.settings.allow_local_model_fallback
+                or self.settings.human_approval_required
+            ):
                 raise RuntimeError(
                     f"Impossible de charger le modèle depuis MLflow : {mlflow_err}"
                 ) from mlflow_err

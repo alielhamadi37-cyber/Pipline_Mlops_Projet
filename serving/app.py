@@ -1,10 +1,17 @@
 from contextlib import asynccontextmanager
+import hmac
 import logging
+import json
+from pathlib import Path
+import re
 from typing import Optional
+from urllib.request import urlopen
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, Header, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
-from config import Settings, get_settings
+from config import Settings, get_settings, mlflow_auth_context
 from serving.model_loader import LoadedModel, ModelRegistryLoader, predict_batch
 from serving.schemas import (
     FEATURE_NAMES,
@@ -15,6 +22,12 @@ from serving.schemas import (
     PredictionRequest,
     PredictionResponse,
 )
+
+
+class ApprovalRequest(BaseModel):
+    approver: str = Field(min_length=1)
+    decision: str
+    reason: str = ""
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +65,30 @@ def create_app(
         version="1.0.0",
         lifespan=lifespan,
     )
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_allowed_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+    def _read_json(path: Path) -> dict:
+        if not path.is_file():
+            return {}
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return {}
+
+    def _get_run_state(run_id: str) -> dict:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", run_id):
+            raise HTTPException(status_code=404, detail="Exécution introuvable")
+        path = cfg.reports_dir / "runs" / run_id / "state.json"
+        state = _read_json(path)
+        if not state:
+            raise HTTPException(status_code=404, detail="Exécution introuvable")
+        return state
 
     def _require_model() -> LoadedModel:
         loaded: Optional[LoadedModel] = getattr(
@@ -91,6 +128,341 @@ def create_app(
             run_id=loaded.run_id if loaded else None,
             expected_features=FEATURE_NAMES,
         )
+
+    @application.get("/runs", tags=["Runs"])
+    @application.get("/dashboard/runs", tags=["Dashboard"])
+    def dashboard_runs() -> dict:
+        runs_dir = cfg.reports_dir / "runs"
+        runs = []
+        if runs_dir.is_dir():
+            for state_path in sorted(runs_dir.glob("*/state.json"), reverse=True):
+                state = _read_json(state_path)
+                if not state:
+                    continue
+                run_id = state["run_id"]
+                audit_path = cfg.reports_dir / "runs" / run_id / "audit.jsonl"
+                qa_path = cfg.reports_dir / "runs" / run_id / "qa_report.json"
+                if not qa_path.is_file():
+                    qa_path = cfg.reports_dir / "qa_report.json"
+                qa = _read_json(qa_path) if qa_path.is_file() else {}
+                if qa.get("run_id") != run_id:
+                    qa = {}
+                runs.append({
+                    **state,
+                    "qa_status": qa.get("status") if qa.get("run_id") == run_id else None,
+                    "audit_available": audit_path.is_file(),
+                })
+        runs.sort(key=lambda run: run.get("updated_at", ""), reverse=True)
+        return {"count": len(runs), "runs": runs}
+
+    @application.get("/runs/{run_id}/state", tags=["Runs"])
+    def run_state(run_id: str) -> dict:
+        return _get_run_state(run_id)
+
+    @application.get("/runs/{run_id}/qa", tags=["Runs"])
+    def run_qa(run_id: str) -> dict:
+        _get_run_state(run_id)
+        run_report = _read_json(cfg.reports_dir / "runs" / run_id / "qa_report.json")
+        if run_report.get("run_id") == run_id:
+            return run_report
+        latest_report = _read_json(cfg.reports_dir / "qa_report.json")
+        if latest_report.get("run_id") == run_id:
+            return latest_report
+        return {
+            "status": "NOT_AVAILABLE",
+            "run_id": run_id,
+            "reason": "Aucun rapport QA persistant n'est associé à cette exécution.",
+        }
+
+    @application.get("/runs/{run_id}/audit", tags=["Runs"])
+    @application.get("/dashboard/runs/{run_id}/audit", tags=["Dashboard"])
+    def run_audit(run_id: str) -> dict:
+        _get_run_state(run_id)
+        audit_path = cfg.reports_dir / "runs" / run_id / "audit.jsonl"
+        events = []
+        if audit_path.is_file():
+            for line_number, line in enumerate(
+                audit_path.read_text(encoding="utf-8").splitlines(), start=1
+            ):
+                if line:
+                    try:
+                        events.append(json.loads(line))
+                    except json.JSONDecodeError as exc:
+                        raise HTTPException(
+                            status_code=500,
+                            detail=f"Journal d'audit invalide à la ligne {line_number}",
+                        ) from exc
+        return {"run_id": run_id, "count": len(events), "events": events}
+
+    @application.get("/approvals", tags=["Approvals"])
+    def list_approvals() -> dict:
+        history = []
+        approval_path = cfg.reports_dir / "approvals.jsonl"
+        if approval_path.is_file():
+            for line_number, line in enumerate(
+                approval_path.read_text(encoding="utf-8").splitlines(), start=1
+            ):
+                if line:
+                    try:
+                        history.append(json.loads(line))
+                    except json.JSONDecodeError as exc:
+                        raise HTTPException(
+                            status_code=500,
+                            detail=f"Journal d'approbation invalide à la ligne {line_number}",
+                        ) from exc
+
+        pending = []
+        runs_dir = cfg.reports_dir / "runs"
+        if runs_dir.is_dir():
+            for state_path in runs_dir.glob("*/state.json"):
+                state = _read_json(state_path)
+                if (
+                    state.get("status") == "PENDING_APPROVAL"
+                    and state.get("approval_status") == "WAITING_APPROVAL"
+                    and state.get("quality_gate_status") == "ACCEPTED"
+                ):
+                    qa = _read_json(
+                        cfg.reports_dir / "runs" / state["run_id"] / "qa_report.json"
+                    )
+                    if qa.get("quality_gate", {}).get("status", qa.get("status")) != "PASS":
+                        continue
+                    pending.append({
+                        "run_id": state["run_id"],
+                        "status": "WAITING_APPROVAL",
+                        "quality_gate_status": state.get("quality_gate_status"),
+                        "model_version": state.get("model_version"),
+                        "updated_at": state.get("updated_at"),
+                    })
+        return {"pending": pending, "history": history}
+
+    @application.get("/registry", tags=["Registry"])
+    @application.get("/dashboard/registry", tags=["Dashboard"])
+    def model_registry() -> dict:
+        try:
+            import mlflow
+
+            with mlflow_auth_context(cfg, "serving"):
+                client = mlflow.MlflowClient(tracking_uri=cfg.mlflow_tracking_uri)
+                versions = client.search_model_versions(
+                    f"name='{cfg.mlflow_model_name}'"
+                )
+                alias_version = None
+                try:
+                    alias_version = str(
+                        client.get_model_version_by_alias(
+                            cfg.mlflow_model_name, cfg.mlflow_model_alias
+                        ).version
+                    )
+                except Exception:
+                    logger.info("Aucun alias champion disponible dans le Registry.")
+                entries = []
+                for version in versions:
+                    run = client.get_run(version.run_id)
+                    entries.append({
+                        "name": version.name,
+                        "version": str(version.version),
+                        "run_id": version.run_id,
+                        "created_at": getattr(version, "creation_timestamp", None),
+                        "aliases": list(getattr(version, "aliases", []) or []),
+                        "champion": str(version.version) == alias_version,
+                        "metrics": dict(run.data.metrics),
+                        "tags": dict(run.data.tags),
+                    })
+            entries.sort(key=lambda item: int(item["version"]), reverse=True)
+            return {
+                "model_name": cfg.mlflow_model_name,
+                "champion_version": alias_version,
+                "versions": entries,
+            }
+        except Exception as exc:
+            logger.exception("Impossible de lire le Model Registry MLflow.")
+            raise HTTPException(
+                status_code=503,
+                detail=f"Model Registry indisponible : {exc}",
+            ) from exc
+
+    @application.get("/dashboard/services", tags=["Dashboard"])
+    def dashboard_services() -> dict:
+        services = {
+            "serving": {"status": "healthy"},
+            "mlflow": {"status": "unavailable"},
+            "object_storage": {"status": "unavailable"},
+        }
+        try:
+            with urlopen(f"{cfg.mlflow_tracking_uri.rstrip('/')}/health", timeout=3):
+                services["mlflow"] = {"status": "healthy"}
+        except Exception as exc:
+            logger.warning("Vérification MLflow échouée: %s", exc)
+            services["mlflow"] = {"status": "unavailable", "reason": str(exc)}
+        try:
+            import boto3
+
+            s3_key, s3_secret = cfg.resolve_s3_credentials("serving")
+            client = boto3.client(
+                "s3",
+                endpoint_url=cfg.s3_endpoint_url,
+                aws_access_key_id=s3_key,
+                aws_secret_access_key=s3_secret,
+                region_name=cfg.aws_default_region,
+            )
+            client.head_bucket(Bucket=cfg.mlflow_artifacts_bucket)
+            services["object_storage"] = {"status": "healthy"}
+        except Exception as exc:
+            logger.warning("Vérification du stockage objet échouée: %s", exc)
+            services["object_storage"] = {"status": "unavailable", "reason": str(exc)}
+        return {"services": services}
+
+    @application.get("/runs/{run_id}", tags=["Runs"])
+    @application.get("/dashboard/runs/{run_id}", tags=["Dashboard"])
+    def dashboard_run_detail(run_id: str) -> dict:
+        state = _get_run_state(run_id)
+        qa = run_qa(run_id)
+        run_reports_dir = cfg.reports_dir / "runs" / run_id
+        validation = _read_json(run_reports_dir / "validation_report.json")
+        quality = _read_json(run_reports_dir / "quality_report.json")
+        manifest = _read_json(run_reports_dir / "manifest.json")
+
+        audit = run_audit(run_id)["events"]
+
+        approval_path = cfg.reports_dir / "approvals.jsonl"
+        approval = None
+        if approval_path.is_file():
+            for line in approval_path.read_text(encoding="utf-8").splitlines():
+                if not line:
+                    continue
+                record = json.loads(line)
+                if record.get("run_id") == run_id:
+                    approval = record
+
+        return {
+            "state": state,
+            "qa": qa,
+            "validation": validation,
+            "quality": quality,
+            "manifest": manifest,
+            "audit": audit,
+            "approval": approval,
+        }
+
+    @application.post("/dashboard/runs/{run_id}/approval", tags=["Dashboard"])
+    def decide_run_approval(
+        run_id: str,
+        payload: ApprovalRequest,
+        authorization: Optional[str] = Header(default=None),
+    ) -> dict:
+        from agents.release_agent import ReleaseAgent
+        from orchestration.human_approval import HumanApprovalStore
+        from orchestration.audit_log import AuditLog
+        from orchestration.pipeline_state import PipelineState
+
+        state = _get_run_state(run_id)
+        if not cfg.approval_api_token:
+            raise HTTPException(
+                status_code=503,
+                detail="Approbation désactivée : configurez APPROVAL_API_TOKEN côté serveur.",
+            )
+        expected_authorization = f"Bearer {cfg.approval_api_token}"
+        if not authorization or not hmac.compare_digest(
+            authorization, expected_authorization
+        ):
+            raise HTTPException(status_code=403, detail="Jeton d'approbation invalide")
+        if not payload.approver.strip():
+            raise HTTPException(status_code=422, detail="L'approbateur est obligatoire")
+
+        decision = payload.decision.upper()
+        if decision not in {"APPROVED", "REJECTED"}:
+            raise HTTPException(status_code=422, detail="Décision invalide")
+        if state.get("status") != "PENDING_APPROVAL":
+            raise HTTPException(
+                status_code=409,
+                detail="Cette exécution n'est pas en attente d'approbation.",
+            )
+        if state.get("quality_gate_status") != "ACCEPTED":
+            raise HTTPException(
+                status_code=409,
+                detail="Le Quality Gate doit être accepté avant approbation.",
+            )
+        qa = run_qa(run_id)
+        if qa.get("quality_gate", {}).get("status", qa.get("status")) != "PASS":
+            raise HTTPException(
+                status_code=409,
+                detail="Le rapport QA n'autorise pas cette approbation.",
+            )
+
+        record = HumanApprovalStore(cfg.reports_dir).decide(
+            run_id=run_id,
+            approver=payload.approver,
+            decision=decision,
+            reason=payload.reason,
+        )
+        promotion = None
+        if decision == "APPROVED":
+            try:
+                promotion = ReleaseAgent(
+                    cfg.reports_dir,
+                    settings=cfg,
+                ).promote_approved_model(
+                    run_id=run_id,
+                    model_version=state.get("model_version"),
+                )
+            except Exception as exc:
+                logger.exception(
+                    "Approbation enregistrée, mais promotion MLflow échouée pour %s.",
+                    run_id,
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "Approbation enregistrée, mais la promotion MLflow a échoué : "
+                        f"{exc}"
+                    ),
+                ) from exc
+        pipeline_state = PipelineState.from_dict(state)
+        pipeline_state.approval_status = decision
+        pipeline_state.transition(decision)
+        pipeline_state.save(cfg.reports_dir)
+        AuditLog(run_id, cfg.reports_dir).record(
+            "HumanApproval",
+            "approval",
+            decision.lower(),
+            decision,
+            reason=payload.reason,
+            metadata={
+                "approver": payload.approver,
+                "promotion": promotion,
+            },
+        )
+        if decision == "APPROVED":
+            try:
+                loaded = model_loader.load()
+                if (
+                    loaded is None
+                    or loaded.source != "mlflow_registry"
+                    or loaded.version != str(state.get("model_version"))
+                ):
+                    raise RuntimeError(
+                        "Serving n'a pas rechargé la version MLflow promue."
+                    )
+                application.state.loaded_model = loaded
+                promotion["serving_reloaded"] = True
+            except Exception as exc:
+                logger.exception(
+                    "Version promue dans MLflow, mais rechargement Serving échoué pour %s.",
+                    run_id,
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "Version promue dans MLflow et état approuvé enregistré, "
+                        "mais le rechargement Serving a échoué. Réessayez /model/reload : "
+                        f"{exc}"
+                    ),
+                ) from exc
+        return {
+            "approval": record,
+            "promotion": promotion,
+            "state": pipeline_state.to_dict(),
+        }
 
     @application.post("/model/reload", response_model=ModelInfoResponse, tags=["Model"])
     def reload_model() -> ModelInfoResponse:

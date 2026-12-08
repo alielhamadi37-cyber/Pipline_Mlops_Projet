@@ -27,11 +27,22 @@ class DataAgent:
         self.endpoint_url = endpoint_url or cfg.s3_endpoint_url
         self.bucket_name = bucket_name or cfg.s3_bucket
 
-        self.s3 = s3_client or boto3.client(
+        if s3_client is not None:
+            self.s3 = s3_client
+            return
+
+        if aws_access_key_id and aws_secret_access_key:
+            resolved_key, resolved_secret = aws_access_key_id, aws_secret_access_key
+        else:
+            cfg_key, cfg_secret = cfg.resolve_s3_credentials("data_agent")
+            resolved_key = aws_access_key_id or cfg_key
+            resolved_secret = aws_secret_access_key or cfg_secret
+
+        self.s3 = boto3.client(
             "s3",
             endpoint_url=self.endpoint_url,
-            aws_access_key_id=aws_access_key_id or cfg.aws_access_key_id,
-            aws_secret_access_key=aws_secret_access_key or cfg.aws_secret_access_key,
+            aws_access_key_id=resolved_key,
+            aws_secret_access_key=resolved_secret,
             region_name=region_name or cfg.aws_default_region,
             config=Config(signature_version="s3v4")
         )

@@ -10,7 +10,9 @@ COPY requirements-serving.txt .
 RUN pip install --no-cache-dir -r requirements-serving.txt
 
 COPY config.py .
+COPY agents ./agents
 COPY serving ./serving
+COPY orchestration ./orchestration
 COPY models ./models
 
 EXPOSE 8000

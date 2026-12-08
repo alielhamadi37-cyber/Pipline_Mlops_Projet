@@ -28,6 +28,7 @@ def _tmp_settings(tmp_path):
         model_local_path=tmp_path / "models" / "random_forest.joblib",
         reports_dir=tmp_path / "reports",
         validation_report_path=tmp_path / "reports" / "validation_report.json",
+        human_approval_required=False,
     )
 
 
@@ -64,7 +65,7 @@ def test_orchestrator_full_run_success(tmp_path, monkeypatch):
     monkeypatch.setattr(
         orch_module.TrainingAgent,
         "log_to_mlflow",
-        lambda self, pipeline_run_id=None, validation_report_path=None: True,
+        lambda self, *args, **kwargs: True,
     )
 
     orchestrator = Orchestrator(settings=cfg)

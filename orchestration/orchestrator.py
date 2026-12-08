@@ -3,13 +3,17 @@ from datetime import datetime
 from pathlib import Path
 import json
 import logging
+import shutil
+import subprocess
 import uuid
 
 from agents.data_agent.data_agent import DataAgent
 from agents.data_agent.data_quality import DataQuality
 from agents.training_agent.training_agent import TrainingAgent
 from agents.validation_agent.validation_agent import ValidationAgent
-from config import Settings, get_settings
+from config import Settings, get_settings, mlflow_auth_context
+from orchestration.pipeline_state import PipelineState
+from orchestration.audit_log import AuditLog
 
 
 logger = logging.getLogger(__name__)
@@ -61,6 +65,11 @@ class Orchestrator:
         )
 
         self.dataset_hash = None
+        self.storage_key = None
+        self.dataset_id = None
+        self.dataset_version = None
+        self.state = PipelineState(run_id=self.run_id)
+        self.audit = AuditLog(run_id=self.run_id, reports_dir=self.settings.reports_dir)
 
     # ==========================================
     # JOURNALISATION DES ETAPES
@@ -165,8 +174,19 @@ class Orchestrator:
                 f"Rapport qualité introuvable : {self.quality_report}"
             )
 
+        run_reports_dir = Path(self.settings.reports_dir) / "runs" / self.run_id
+        run_reports_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.quality_report, run_reports_dir / "quality_report.json")
+
         logger.info(
             "Contrôle qualité terminé avec succès."
+        )
+        self.audit.record(
+            "DataQuality",
+            "dataset",
+            "validate",
+            "SUCCESS",
+            metadata={"quality_report": str(self.quality_report)},
         )
 
     # ==========================================
@@ -190,11 +210,26 @@ class Orchestrator:
             self.cleaned_data
         )
 
+        self.dataset_id = self.cleaned_data.stem
+        self.dataset_version = f"sha256:{self.dataset_hash[:12]}"
+
         # Clés de stockage
 
         cleaned_key = (
             f"sha256/{self.dataset_hash}/"
             f"breast_cancer_cleaned.csv"
+        )
+        self.storage_key = cleaned_key
+        self.state.dataset_id = self.dataset_id
+        self.state.dataset_sha256 = self.dataset_hash
+        self.state.storage_key = cleaned_key
+        self.state.save(self.settings.reports_dir)
+        self.audit.record(
+            "DataAgent",
+            "dataset",
+            "sha256_verify",
+            "SUCCESS",
+            metadata={"dataset_sha256": self.dataset_hash, "storage_key": cleaned_key},
         )
 
         quality_key = (
@@ -237,6 +272,10 @@ class Orchestrator:
                 indent=4,
                 ensure_ascii=False
             )
+
+        run_reports_dir = Path(self.settings.reports_dir) / "runs" / self.run_id
+        run_reports_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(manifest_path, run_reports_dir / "manifest.json")
 
         logger.info(
             "Empreinte SHA-256 : %s",
@@ -294,6 +333,13 @@ class Orchestrator:
 
         logger.info(
             "Dataset vérifié et versionné avec succès."
+        )
+        self.audit.record(
+            "DataAgent",
+            "dataset",
+            "version_and_upload",
+            "SUCCESS",
+            metadata={"dataset_sha256": self.dataset_hash, "storage_key": cleaned_key},
         )
 
         logger.info(
@@ -387,8 +433,25 @@ class Orchestrator:
 
         validation_agent = ValidationAgent(settings=self.settings)
 
+        robustness_result = validation_agent.robustness_check(
+            dataset=training_agent.df,
+            model=training_agent.model,
+            X_validation=training_agent.X_test,
+            y_validation=training_agent.y_test,
+        )
         accepted = validation_agent.validate(
-            training_agent.metrics
+            training_agent.metrics,
+            run_id=self.run_id,
+            dataset_sha256=self.dataset_hash,
+            robustness_result=robustness_result,
+        )
+        champion_metrics = self._get_champion_metrics()
+        qa_report = validation_agent.build_qa_report(
+            training_agent.metrics,
+            champion_metrics=champion_metrics,
+            dataset=training_agent.df,
+            run_id=self.run_id,
+            robustness_result=robustness_result,
         )
 
         validation_agent.save_report()
@@ -415,21 +478,84 @@ class Orchestrator:
             "Statut de validation : %s",
             results["status"]
         )
+        logger.info(
+            "Statut QA / robustesse : %s",
+            qa_report["status"]
+        )
+        logger.info(
+            "Rapport QA : %s",
+            qa_report["report_path"]
+        )
 
         logger.info(
             "Rapport de validation : %s",
             self.validation_report
         )
 
+        accepted = accepted and qa_report["status"] == "PASS"
         if not accepted:
+            gate_status = qa_report["status"]
+            self.state.quality_gate_status = (
+                "REVIEW" if gate_status == "REVIEW" else "REJECTED"
+            )
+            terminal_status = "BLOCKED" if gate_status == "REVIEW" else "FAILED"
+            self.state.transition(terminal_status)
+            self.state.save(self.settings.reports_dir)
+            self.audit.record(
+                "ValidationAgent",
+                "quality_gate",
+                "validate",
+                gate_status,
+                reason=qa_report["quality_gate"]["reason"],
+                metadata={"robustness_status": robustness_result["status"], "qa_status": qa_report["status"]},
+            )
 
             raise RuntimeError(
-                "Modèle rejeté : les seuils de validation ne sont pas atteints."
+                f"Modèle bloqué : statut du Quality Gate {gate_status}."
             )
 
         logger.info(
             "Modèle accepté par le Validation Agent."
         )
+        self.state.quality_gate_status = "ACCEPTED"
+        self.state.transition("VALIDATING")
+        self.state.save(self.settings.reports_dir)
+        self.audit.record(
+            "ValidationAgent",
+            "quality_gate",
+            "validate",
+            "ACCEPTED",
+            metadata={"robustness_status": robustness_result["status"], "qa_status": qa_report["status"]},
+        )
+
+    def _get_champion_metrics(self):
+        try:
+            import mlflow
+
+            with mlflow_auth_context(self.settings, "validation_agent"):
+                client = mlflow.MlflowClient(
+                    tracking_uri=self.settings.mlflow_tracking_uri
+                )
+                champion = client.get_model_version_by_alias(
+                    self.settings.mlflow_model_name,
+                    self.settings.mlflow_model_alias,
+                )
+                run = client.get_run(champion.run_id)
+                expected_metrics = {
+                    "accuracy",
+                    "precision_malignant",
+                    "recall_malignant",
+                    "f1_malignant",
+                }
+                metrics = {
+                    key: float(value)
+                    for key, value in run.data.metrics.items()
+                    if key in expected_metrics
+                }
+                return metrics or None
+        except Exception as exc:
+            logger.info("Comparaison champion non disponible: %s", exc)
+            return None
 
     # ==========================================
     # SAUVEGARDE DU MODELE
@@ -450,6 +576,31 @@ class Orchestrator:
             "Modèle sauvegardé avec succès."
         )
 
+    def _get_git_commit(self):
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if result.returncode == 0:
+                commit = result.stdout.strip()
+                return commit or None
+        except Exception as exc:
+            self.state.mark_failed("Orchestrator", str(exc))
+            self.state.save(self.settings.reports_dir)
+            self.audit.record(
+                "Orchestrator",
+                "pipeline",
+                "error",
+                "FAILED",
+                reason=str(exc),
+            )
+            pass
+        return None
+
     # ==========================================
     # 6. MLFLOW TRACKING
     # ==========================================
@@ -465,9 +616,21 @@ class Orchestrator:
             "MLFLOW TRACKING"
         )
 
+        manifest_path = self.manifest_dir / "manifest.json"
+        git_commit = self._get_git_commit()
+
         if not training_agent.log_to_mlflow(
             pipeline_run_id=self.run_id,
-            validation_report_path=self.validation_report
+            validation_report_path=self.validation_report,
+            dataset_sha256=self.dataset_hash,
+            storage_key=self.storage_key,
+            dataset_id=self.dataset_id,
+            dataset_version=self.dataset_version,
+            git_commit=git_commit,
+            author=self.settings.pipeline_author,
+            quality_report_path=self.quality_report,
+            manifest_path=manifest_path,
+            validation_accepted=not self.settings.human_approval_required,
         ):
 
             raise RuntimeError(
@@ -476,6 +639,17 @@ class Orchestrator:
 
         logger.info(
             "Résultats, modèle et rapport de validation enregistrés dans MLflow."
+        )
+        self.audit.record(
+            "TrainingAgent",
+            "mlflow",
+            "register_model",
+            "SUCCESS",
+            metadata={
+                "mlflow_run_id": training_agent.mlflow_run_id,
+                "model_version": training_agent.registered_model_version,
+                "alias_assigned": not self.settings.human_approval_required,
+            },
         )
 
     # ==========================================
@@ -498,6 +672,16 @@ class Orchestrator:
         logger.info("=" * 60)
 
         try:
+            if (
+                self.settings.human_approval_required
+                and not self.settings.approval_api_token
+            ):
+                raise RuntimeError(
+                    "HUMAN_APPROVAL_REQUIRED est activé mais APPROVAL_API_TOKEN n'est pas configuré."
+                )
+            self.state.transition("RUNNING")
+            self.state.save(self.settings.reports_dir)
+            self.audit.record("Orchestrator", "pipeline", "start", "STARTED")
 
             # ETAPE 1 : DATA AGENT
 
@@ -516,6 +700,16 @@ class Orchestrator:
             # ETAPE 4 : TRAINING AGENT
 
             training_agent = self._run_training()
+            self.state.mark_completed("TrainingAgent")
+            self.state.metrics = training_agent.metrics
+            self.state.save(self.settings.reports_dir)
+            self.audit.record(
+                "TrainingAgent",
+                "training",
+                "train_and_evaluate",
+                "SUCCESS",
+                metadata={"metrics": training_agent.metrics},
+            )
 
             # ETAPE 5 : VALIDATION AGENT
 
@@ -533,6 +727,34 @@ class Orchestrator:
 
             self._run_mlflow(
                 training_agent
+            )
+            self.state.model_version = training_agent.registered_model_version
+            self.state.quality_gate_status = "ACCEPTED"
+            if self.settings.human_approval_required:
+                self.state.approval_status = "WAITING_APPROVAL"
+                self.state.transition("PENDING_APPROVAL")
+                self.state.save(self.settings.reports_dir)
+                self.audit.record(
+                    "Orchestrator",
+                    "approval",
+                    "request",
+                    "WAITING_APPROVAL",
+                    metadata={"model_version": training_agent.registered_model_version},
+                )
+                logger.info(
+                    "Run en attente d'approbation humaine : %s",
+                    self.run_id,
+                )
+                return True
+
+            self.state.transition("COMPLETED")
+            self.state.save(self.settings.reports_dir)
+            self.audit.record(
+                "Orchestrator",
+                "pipeline",
+                "complete",
+                "SUCCESS",
+                metadata={"model_version": training_agent.registered_model_version},
             )
 
             # RESULTAT FINAL
@@ -565,11 +787,27 @@ class Orchestrator:
 
             return True
 
-        except Exception:
+        except Exception as exc:
 
             logger.exception(
                 "Pipeline arrêté. Run ID : %s",
                 self.run_id
             )
+            if self.state.status in {
+                "CREATED",
+                "RUNNING",
+                "VALIDATING",
+                "APPROVED",
+                "REJECTED",
+            }:
+                self.state.mark_failed("Orchestrator", str(exc))
+                self.state.save(self.settings.reports_dir)
+                self.audit.record(
+                    "Orchestrator",
+                    "pipeline",
+                    "error",
+                    "FAILED",
+                    reason=str(exc),
+                )
 
             return False

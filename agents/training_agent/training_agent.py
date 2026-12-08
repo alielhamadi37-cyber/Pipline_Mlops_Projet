@@ -1,5 +1,7 @@
 
+from contextlib import ExitStack
 from pathlib import Path
+import time
 
 import joblib
 import pandas as pd
@@ -16,16 +18,36 @@ from sklearn.metrics import (
     confusion_matrix
 )
 
-from config import Settings, get_settings
+from config import Settings, get_settings, mlflow_auth_context
 
 mlflow = None
 
 
 class TrainingAgent:
 
+    def _retry_mlflow_operation(self, operation_name, operation, max_attempts=4):
+        last_error = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return operation()
+            except Exception as error:
+                last_error = error
+                print(
+                    f"Tentative MLflow {attempt}/{max_attempts} échouée "
+                    f"pour {operation_name}: {repr(error)}"
+                )
+                if attempt < max_attempts:
+                    delay = 2 ** (attempt - 1)
+                    print(f"Nouvelle tentative dans {delay} seconde(s)...")
+                    time.sleep(delay)
+        raise RuntimeError(
+            f"{operation_name} a échoué après {max_attempts} tentatives"
+        ) from last_error
+
     def __init__(self, settings: Settings | None = None):
 
         cfg = settings or get_settings()
+        self.settings = cfg
 
         # ==========================================
         # 1. CONFIGURATION DES CHEMINS
@@ -68,6 +90,8 @@ class TrainingAgent:
         self.y_pred = None
 
         self.metrics = {}
+        self.mlflow_run_id = None
+        self.registered_model_version = None
 
         # ==========================================
         # 3. PARAMETRES DU MODELE
@@ -90,6 +114,7 @@ class TrainingAgent:
         self.mlflow_experiment_name = cfg.mlflow_experiment_name
         self.registered_model_name = cfg.mlflow_model_name
         self.model_alias = cfg.mlflow_model_alias
+        self.author = cfg.pipeline_author
 
     # ==========================================
     # 1. CHARGEMENT DU DATASET
@@ -387,7 +412,17 @@ class TrainingAgent:
     def log_to_mlflow(
         self,
         pipeline_run_id=None,
-        validation_report_path=None
+        validation_report_path=None,
+        dataset_sha256=None,
+        storage_key=None,
+        dataset_id=None,
+        dataset_version=None,
+        git_commit=None,
+        author=None,
+        quality_report_path=None,
+        manifest_path=None,
+        validation_accepted=True,
+        extra_artifact_paths=None,
     ):
 
         print("\n========== MLFLOW TRACKING ==========")
@@ -443,12 +478,18 @@ class TrainingAgent:
                 import mlflow.sklearn  # noqa: F401
                 mlflow = _mlflow
 
-            mlflow.set_tracking_uri(self.mlflow_tracking_uri)
-            mlflow.set_experiment(self.mlflow_experiment_name)
+            with ExitStack() as stack:
+                stack.enter_context(
+                    mlflow_auth_context(self.settings, "training_agent")
+                )
+                mlflow.set_tracking_uri(self.mlflow_tracking_uri)
+                mlflow.set_experiment(self.mlflow_experiment_name)
 
-            with mlflow.start_run(
-                run_name="RandomForest_BreastCancer"
-            ) as run:
+                run = stack.enter_context(
+                    mlflow.start_run(
+                        run_name="RandomForest_BreastCancer"
+                    )
+                )
 
                 # 1. Paramètres du modèle
 
@@ -500,6 +541,29 @@ class TrainingAgent:
                         pipeline_run_id
                     )
 
+                if dataset_sha256:
+                    mlflow.set_tag("dataset_sha256", dataset_sha256)
+                    mlflow.log_param("dataset_sha256", dataset_sha256)
+
+                if storage_key:
+                    mlflow.set_tag("storage_key", storage_key)
+                    mlflow.log_param("storage_key", storage_key)
+
+                if dataset_id:
+                    mlflow.set_tag("dataset_id", dataset_id)
+                    mlflow.log_param("dataset_id", dataset_id)
+
+                if dataset_version:
+                    mlflow.set_tag("dataset_version", dataset_version)
+                    mlflow.log_param("dataset_version", dataset_version)
+
+                if git_commit:
+                    mlflow.set_tag("git_commit", git_commit)
+
+                resolved_author = author or self.author
+                if resolved_author:
+                    mlflow.set_tag("author", resolved_author)
+
                 # 3. Métriques
 
                 mlflow.log_metrics(
@@ -508,44 +572,94 @@ class TrainingAgent:
 
                 # 4. Rapports d'évaluation
 
-                mlflow.log_artifact(
-                    str(self.report_path),
-                    artifact_path="reports"
+                self._retry_mlflow_operation(
+                    "téléversement du rapport de classification",
+                    lambda: mlflow.log_artifact(
+                        str(self.report_path),
+                        artifact_path="reports",
+                    ),
                 )
 
-                mlflow.log_artifact(
-                    str(self.confusion_matrix_path),
-                    artifact_path="reports"
+                self._retry_mlflow_operation(
+                    "téléversement de la matrice de confusion",
+                    lambda: mlflow.log_artifact(
+                        str(self.confusion_matrix_path),
+                        artifact_path="reports",
+                    ),
                 )
 
-                # 5. Rapport de validation
+                # 5. Rapport de validation & artefacts dataset
 
                 if validation_report_path is not None:
 
-                    mlflow.log_artifact(
-                        str(validation_report_path),
-                        artifact_path="validation"
+                    self._retry_mlflow_operation(
+                        "téléversement du rapport de validation",
+                        lambda: mlflow.log_artifact(
+                            str(validation_report_path),
+                            artifact_path="validation",
+                        ),
                     )
+
+                if quality_report_path is not None and Path(quality_report_path).is_file():
+                    self._retry_mlflow_operation(
+                        "téléversement du rapport qualité",
+                        lambda: mlflow.log_artifact(
+                            str(quality_report_path),
+                            artifact_path="data_quality",
+                        ),
+                    )
+
+                if manifest_path is not None and Path(manifest_path).is_file():
+                    self._retry_mlflow_operation(
+                        "téléversement du manifeste",
+                        lambda: mlflow.log_artifact(
+                            str(manifest_path),
+                            artifact_path="data_manifest",
+                        ),
+                    )
+
+                if extra_artifact_paths:
+                    for artifact_subpath, extra_path in extra_artifact_paths:
+                        if extra_path is not None and Path(extra_path).is_file():
+                            self._retry_mlflow_operation(
+                                f"téléversement de {extra_path}",
+                                lambda: mlflow.log_artifact(
+                                    str(extra_path),
+                                    artifact_path=artifact_subpath,
+                                ),
+                            )
 
                 # 6. Modèle Joblib
 
-                mlflow.log_artifact(
-                    str(self.model_path),
-                    artifact_path="model"
+                self._retry_mlflow_operation(
+                    "téléversement du modèle Joblib",
+                    lambda: mlflow.log_artifact(
+                        str(self.model_path),
+                        artifact_path="model",
+                    ),
                 )
 
                 # 7. Enregistrement dans MLflow Model Registry
 
+                self.mlflow_run_id = run.info.run_id
+                self.registered_model_version = None
+
                 if hasattr(mlflow, "sklearn") and hasattr(mlflow.sklearn, "log_model"):
-                    model_info = mlflow.sklearn.log_model(
-                        sk_model=self.model,
-                        name="sklearn_model",
-                        registered_model_name=self.registered_model_name,
-                        serialization_format="cloudpickle",
+                    model_info = self._retry_mlflow_operation(
+                        "enregistrement du modèle dans MLflow",
+                        lambda: mlflow.sklearn.log_model(
+                            sk_model=self.model,
+                            name="sklearn_model",
+                            registered_model_name=self.registered_model_name,
+                            serialization_format="cloudpickle",
+                        ),
                     )
                     version = getattr(model_info, "registered_model_version", None)
+                    if version is not None:
+                        self.registered_model_version = str(version)
                     if (
-                        version is not None
+                        validation_accepted
+                        and version is not None
                         and self.model_alias
                         and hasattr(mlflow, "MlflowClient")
                     ):

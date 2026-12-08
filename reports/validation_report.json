@@ -1,5 +1,9 @@
 {
-    "timestamp": "2026-12-03T16:26:18.570977+00:00",
+    "timestamp": "2026-12-05T17:23:23.220064+00:00",
+    "run_id": "run_20261205_172320_adb4e61c",
+    "agent": "ValidationAgent",
+    "dataset_sha256": "88e2d0ed93d16101853673d436f941f91678f7b2d38c9ebf6a9cd09b925c2970",
+    "reason": "Tous les seuils requis et les contrôles de robustesse sont satisfaits.",
     "status": "ACCEPTED",
     "accepted": true,
     "thresholds": {

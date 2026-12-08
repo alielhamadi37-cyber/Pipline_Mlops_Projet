@@ -99,3 +99,24 @@ def test_training_agent_load_dataset_missing_file(tmp_path):
     cfg = _settings_for_tmp(tmp_path)
     agent = TrainingAgent(settings=cfg)
     assert agent.load_dataset() is False
+
+
+def test_training_agent_retries_mlflow_operation(tmp_path, monkeypatch):
+    agent = TrainingAgent(settings=_settings_for_tmp(tmp_path))
+    attempts = {"count": 0}
+
+    def flaky_operation():
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            raise RuntimeError("RemoteDisconnected")
+        return "success"
+
+    monkeypatch.setattr(training_module.time, "sleep", lambda _seconds: None)
+
+    result = agent._retry_mlflow_operation(
+        "téléversement test",
+        flaky_operation,
+    )
+
+    assert result == "success"
+    assert attempts["count"] == 3
