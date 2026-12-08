@@ -20,6 +20,8 @@ from serving.schemas import (
     PredictionRequest,
 )
 
+APPROVAL_SIGNING_KEY = "test-only-approval-signing-key-32-bytes"
+
 
 def _get_endpoint(app, path: str, method: str):
     for route in app.routes:
@@ -268,6 +270,7 @@ def test_dashboard_lists_and_approves_existing_run(tmp_path, monkeypatch):
     cfg = Settings(
         reports_dir=tmp_path,
         approval_api_token="test-token",
+        approval_signing_key=APPROVAL_SIGNING_KEY,
     )
     fake_loader = MagicMock()
     app = create_app(settings=cfg, loader=fake_loader)
@@ -354,6 +357,7 @@ def test_approval_rejected_when_run_is_not_waiting(tmp_path):
     cfg = Settings(
         reports_dir=tmp_path,
         approval_api_token="test-token",
+        approval_signing_key=APPROVAL_SIGNING_KEY,
     )
     app = create_app(settings=cfg, loader=MagicMock())
 

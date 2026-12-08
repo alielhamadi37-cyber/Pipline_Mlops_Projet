@@ -143,7 +143,12 @@ class Orchestrator:
 
         quality_agent = DataQuality(
             file_path=str(self.raw_data),
-            target_columns=self.target_columns,
+            target_columns=self.target_columns
+            + (
+                [self.settings.fairness_sensitive_feature]
+                if self.settings.fairness_sensitive_feature
+                else []
+            ),
             output_dir=self.cleaned_data.parent
         )
 
@@ -439,6 +444,13 @@ class Orchestrator:
             X_validation=training_agent.X_test,
             y_validation=training_agent.y_test,
         )
+        fairness_result = validation_agent.fairness_check(
+            y_true=training_agent.y_test,
+            y_pred=training_agent.y_pred,
+            sensitive_features=training_agent.sensitive_features_test,
+            sensitive_feature_name=self.settings.fairness_sensitive_feature,
+        )
+        drift_result = validation_agent.drift_check(training_agent.X)
         accepted = validation_agent.validate(
             training_agent.metrics,
             run_id=self.run_id,
@@ -452,6 +464,8 @@ class Orchestrator:
             dataset=training_agent.df,
             run_id=self.run_id,
             robustness_result=robustness_result,
+            fairness_result=fairness_result,
+            drift_result=drift_result,
         )
 
         validation_agent.save_report()
@@ -507,7 +521,12 @@ class Orchestrator:
                 "validate",
                 gate_status,
                 reason=qa_report["quality_gate"]["reason"],
-                metadata={"robustness_status": robustness_result["status"], "qa_status": qa_report["status"]},
+                metadata={
+                    "robustness_status": robustness_result["status"],
+                    "fairness_status": fairness_result["status"],
+                    "drift_status": drift_result["status"],
+                    "qa_status": qa_report["status"],
+                },
             )
 
             raise RuntimeError(
@@ -674,10 +693,14 @@ class Orchestrator:
         try:
             if (
                 self.settings.human_approval_required
-                and not self.settings.approval_api_token
+                and (
+                    not self.settings.approval_api_token
+                    or not self.settings.approval_signing_key
+                )
             ):
                 raise RuntimeError(
-                    "HUMAN_APPROVAL_REQUIRED est activé mais APPROVAL_API_TOKEN n'est pas configuré."
+                    "HUMAN_APPROVAL_REQUIRED est activé mais APPROVAL_API_TOKEN "
+                    "ou APPROVAL_SIGNING_KEY n'est pas configuré."
                 )
             self.state.transition("RUNNING")
             self.state.save(self.settings.reports_dir)

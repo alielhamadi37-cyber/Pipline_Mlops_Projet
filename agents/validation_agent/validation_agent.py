@@ -313,6 +313,92 @@ class ValidationAgent:
             ),
         }
 
+    def drift_check(self, current_data):
+        reference_path = self.settings.drift_reference_data_path
+        base_result = {
+            "status": "NOT_TESTED",
+            "method": "Evidently DataDriftPreset",
+            "reference_path": str(reference_path) if reference_path else None,
+            "dataset_drift": None,
+            "share_of_drifted_columns": None,
+            "number_of_drifted_columns": None,
+            "number_of_columns": None,
+            "threshold": self.settings.drift_share_threshold,
+            "reason": "Aucun jeu de référence n'est configuré.",
+        }
+        if reference_path is None:
+            return base_result
+        if not reference_path.is_file():
+            raise FileNotFoundError(
+                f"Jeu de référence du drift introuvable : {reference_path}"
+            )
+        if not isinstance(current_data, pd.DataFrame) or current_data.empty:
+            raise ValueError("Le jeu courant du drift doit être un DataFrame non vide.")
+
+        reference_data = pd.read_csv(reference_path)
+        if reference_data.empty:
+            raise ValueError("Le jeu de référence du drift est vide.")
+        missing_columns = [
+            column for column in current_data.columns
+            if column not in reference_data.columns
+        ]
+        if missing_columns:
+            raise ValueError(
+                "Colonnes absentes du jeu de référence du drift : "
+                + ", ".join(map(str, missing_columns))
+            )
+        reference_data = reference_data.loc[:, current_data.columns]
+
+        try:
+            from evidently import Report
+            from evidently.presets import DataDriftPreset
+        except ImportError as exc:
+            raise RuntimeError(
+                "Le contrôle de drift configuré nécessite Evidently; "
+                "installez requirements-qa.txt."
+            ) from exc
+
+        threshold = self.settings.drift_share_threshold
+        report = Report(metrics=[DataDriftPreset(drift_share=threshold)])
+        snapshot = report.run(
+            current_data=current_data,
+            reference_data=reference_data,
+        )
+        drift_metrics = [
+            metric
+            for metric in snapshot.dict().get("metrics", [])
+            if metric.get("config", {}).get("type")
+            == "evidently:metric_v2:DriftedColumnsCount"
+        ]
+        if not drift_metrics:
+            raise RuntimeError(
+                "Evidently n'a pas retourné les métriques globales de drift attendues."
+            )
+
+        result = drift_metrics[0].get("value", {})
+        drift_share = result.get("share")
+        number_of_drifted_columns = result.get("count")
+        if drift_share is None or number_of_drifted_columns is None:
+            raise RuntimeError(
+                "La réponse Evidently ne contient pas les indicateurs globaux de drift."
+            )
+        drift_share = float(drift_share)
+        dataset_drift = drift_share >= threshold
+        passed = not dataset_drift
+        return {
+            **base_result,
+            "status": "PASS" if passed else "FAIL",
+            "dataset_drift": dataset_drift,
+            "share_of_drifted_columns": drift_share,
+            "number_of_drifted_columns": int(number_of_drifted_columns),
+            "number_of_columns": len(current_data.columns),
+            "reason": (
+                "La dérive mesurée respecte le seuil configuré."
+                if passed
+                else "Dérive détectée au-delà du seuil configuré."
+            ),
+        }
+
     def _robust_metrics(self, y_true, y_pred):
         return {
             "accuracy": float(accuracy_score(y_true, y_pred)),
@@ -498,11 +584,21 @@ class ValidationAgent:
         run_id=None,
         robustness_result=None,
         fairness_result=None,
+        drift_result=None,
     ):
         if robustness_result is None:
             robustness_result = self.robustness_check(dataset)
         if fairness_result is None:
             fairness_result = self.fairness_check()
+        if drift_result is None:
+            drift_columns = ["target", "diagnosis"]
+            if self.settings.fairness_sensitive_feature:
+                drift_columns.append(self.settings.fairness_sensitive_feature)
+            drift_result = self.drift_check(
+                dataset.drop(columns=drift_columns, errors="ignore")
+                if isinstance(dataset, pd.DataFrame)
+                else dataset
+            )
         metric_accepted = bool(
             self.validation_result and self.validation_result.get("accepted")
         )
@@ -515,12 +611,21 @@ class ValidationAgent:
             qa_status = "REVIEW"
         elif self.settings.fairness_required and fairness_result["status"] == "NOT_EVALUATED":
             qa_status = "REVIEW"
+        elif drift_result["status"] == "FAIL":
+            qa_status = "FAIL"
+        elif self.settings.drift_required and drift_result["status"] == "NOT_TESTED":
+            qa_status = "REVIEW"
         else:
             qa_status = "PASS"
         if qa_status == "REVIEW":
-            gate_reason = "Une revue humaine est requise car Fairness obligatoire ou l'effectif des groupes n'est pas évaluable."
+            gate_reason = (
+                "Une revue humaine est requise car Fairness ou drift est obligatoire "
+                "mais non évaluable."
+            )
         elif qa_status == "FAIL" and core_checks_pass:
-            gate_reason = "Les écarts Fairness dépassent les seuils configurés."
+            gate_reason = (
+                "Les écarts Fairness ou le drift dépassent les seuils configurés."
+            )
         elif qa_status == "FAIL":
             gate_reason = "Les métriques modèle ou les contrôles de robustesse n'ont pas satisfait les seuils."
         else:
@@ -541,12 +646,7 @@ class ValidationAgent:
                 "reason": gate_reason,
             },
             "fairness": fairness_result,
-            "drift": {
-                "status": "NOT_TESTED",
-                "reason": "Les données de référence et de comparaison temporelles ne sont pas disponibles.",
-                "data_quality": "Disponible via le rapport Great Expectations",
-                "model_performance": "Disponible via les métriques candidat",
-            },
+            "drift": drift_result,
         }
         path = self.reports_dir / "qa_report.json"
         path.parent.mkdir(parents=True, exist_ok=True)
