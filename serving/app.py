@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from config import Settings, get_settings, mlflow_auth_context
+from orchestration.human_approval import HumanApprovalStore
 from serving.model_loader import LoadedModel, ModelRegistryLoader, predict_batch
 from serving.schemas import (
     FEATURE_NAMES,
@@ -196,20 +197,21 @@ def create_app(
 
     @application.get("/approvals", tags=["Approvals"])
     def list_approvals() -> dict:
-        history = []
-        approval_path = cfg.reports_dir / "approvals.jsonl"
-        if approval_path.is_file():
-            for line_number, line in enumerate(
-                approval_path.read_text(encoding="utf-8").splitlines(), start=1
-            ):
-                if line:
-                    try:
-                        history.append(json.loads(line))
-                    except json.JSONDecodeError as exc:
-                        raise HTTPException(
-                            status_code=500,
-                            detail=f"Journal d'approbation invalide à la ligne {line_number}",
-                        ) from exc
+        if not cfg.approval_signing_key:
+            raise HTTPException(
+                status_code=503,
+                detail="Journal d'approbation indisponible : clé de signature absente.",
+            )
+        try:
+            history = HumanApprovalStore(
+                cfg.reports_dir,
+                signing_key=cfg.approval_signing_key,
+            ).list()
+        except (json.JSONDecodeError, ValueError, OSError) as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Journal d'approbation invalide : {exc}",
+            ) from exc
 
         pending = []
         runs_dir = cfg.reports_dir / "runs"
@@ -324,15 +326,12 @@ def create_app(
 
         audit = run_audit(run_id)["events"]
 
-        approval_path = cfg.reports_dir / "approvals.jsonl"
         approval = None
-        if approval_path.is_file():
-            for line in approval_path.read_text(encoding="utf-8").splitlines():
-                if not line:
-                    continue
-                record = json.loads(line)
-                if record.get("run_id") == run_id:
-                    approval = record
+        if cfg.approval_signing_key:
+            approval = HumanApprovalStore(
+                cfg.reports_dir,
+                signing_key=cfg.approval_signing_key,
+            ).get(run_id)
 
         return {
             "state": state,
@@ -351,7 +350,6 @@ def create_app(
         authorization: Optional[str] = Header(default=None),
     ) -> dict:
         from agents.release_agent import ReleaseAgent
-        from orchestration.human_approval import HumanApprovalStore
         from orchestration.audit_log import AuditLog
         from orchestration.pipeline_state import PipelineState
 
@@ -360,6 +358,11 @@ def create_app(
             raise HTTPException(
                 status_code=503,
                 detail="Approbation désactivée : configurez APPROVAL_API_TOKEN côté serveur.",
+            )
+        if not cfg.approval_signing_key:
+            raise HTTPException(
+                status_code=503,
+                detail="Approbation désactivée : configurez APPROVAL_SIGNING_KEY côté serveur.",
             )
         expected_authorization = f"Bearer {cfg.approval_api_token}"
         if not authorization or not hmac.compare_digest(
@@ -389,7 +392,10 @@ def create_app(
                 detail="Le rapport QA n'autorise pas cette approbation.",
             )
 
-        record = HumanApprovalStore(cfg.reports_dir).decide(
+        record = HumanApprovalStore(
+            cfg.reports_dir,
+            signing_key=cfg.approval_signing_key,
+        ).decide(
             run_id=run_id,
             approver=payload.approver,
             decision=decision,

@@ -12,6 +12,8 @@ from orchestration.audit_log import AuditLog
 from orchestration.human_approval import HumanApprovalStore
 from agents.release_agent import ReleaseAgent
 
+APPROVAL_SIGNING_KEY = "test-only-approval-signing-key-32-bytes"
+
 
 def test_pipeline_state_save_resume_and_transition(tmp_path):
     state = PipelineState(run_id="run-test")
@@ -48,8 +50,11 @@ def test_append_only_audit_log(tmp_path):
 
 
 def test_human_approval_blocks_release_and_allows_approval(tmp_path):
-    approvals = HumanApprovalStore(tmp_path)
-    release = ReleaseAgent(tmp_path)
+    approvals = HumanApprovalStore(tmp_path, APPROVAL_SIGNING_KEY)
+    release = ReleaseAgent(
+        tmp_path,
+        settings=Settings(approval_signing_key=APPROVAL_SIGNING_KEY),
+    )
 
     blocked = release.deploy("run-release", "ACCEPTED", "3")
     assert blocked["deployed"] is False
@@ -61,6 +66,18 @@ def test_human_approval_blocks_release_and_allows_approval(tmp_path):
 
     rejected = release.deploy("run-rejected", "ACCEPTED", "4")
     assert rejected["deployed"] is False
+
+
+def test_human_approval_signature_detects_tampering(tmp_path):
+    approvals = HumanApprovalStore(tmp_path, APPROVAL_SIGNING_KEY)
+    approvals.decide("run-signed", "reviewer", "APPROVED", "QA validée")
+
+    record = json.loads(approvals.path.read_text(encoding="utf-8"))
+    record["reason"] = "modified"
+    approvals.path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Signature d'approbation invalide"):
+        approvals.get("run-signed")
 
 
 def test_release_agent_promotes_only_approved_model_for_matching_run(
@@ -83,7 +100,7 @@ def test_release_agent_promotes_only_approved_model_for_matching_run(
         json.dumps({"run_id": run_id, "quality_gate": {"status": "PASS"}}),
         encoding="utf-8",
     )
-    HumanApprovalStore(tmp_path).decide(
+    HumanApprovalStore(tmp_path, APPROVAL_SIGNING_KEY).decide(
         run_id, "reviewer", "APPROVED", "QA validée"
     )
 
@@ -102,6 +119,7 @@ def test_release_agent_promotes_only_approved_model_for_matching_run(
             mlflow_tracking_uri="http://mlflow.test",
             mlflow_model_name="BreastCancerRandomForest",
             mlflow_model_alias="champion",
+            approval_signing_key=APPROVAL_SIGNING_KEY,
         ),
     )
 
@@ -140,7 +158,7 @@ def test_release_agent_refuses_model_from_another_pipeline_run(
         json.dumps({"run_id": run_id, "quality_gate": {"status": "PASS"}}),
         encoding="utf-8",
     )
-    HumanApprovalStore(tmp_path).decide(
+    HumanApprovalStore(tmp_path, APPROVAL_SIGNING_KEY).decide(
         run_id, "reviewer", "APPROVED", "QA validée"
     )
 
@@ -158,6 +176,7 @@ def test_release_agent_refuses_model_from_another_pipeline_run(
             mlflow_tracking_uri="http://mlflow.test",
             mlflow_model_name="BreastCancerRandomForest",
             mlflow_model_alias="champion",
+            approval_signing_key=APPROVAL_SIGNING_KEY,
         ),
     )
 
