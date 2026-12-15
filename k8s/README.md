@@ -33,7 +33,7 @@ kubeconfig local (contexte `docker-desktop`). Git Bash doit être installé.
 
 | Secret | Valeur |
 |---|---|
-| `RELEASE_AGENT_MLFLOW_USERNAME` / `_PASSWORD` | mêmes valeurs que dans `.env` |
+| `RELEASE_AGENT_MLFLOW_USERNAME` / `_PASSWORD` | optionnel : sinon le workflow lit ceux du cluster (`mlops-serving-secrets`) |
 | `PIPELINE_REPORT_SYNC_TOKEN` | optionnel (retour de statut vers l'IHM) |
 
 ## 4. Produire une version candidate puis la publier

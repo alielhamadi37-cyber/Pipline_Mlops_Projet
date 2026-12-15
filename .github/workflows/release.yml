@@ -185,6 +185,25 @@ jobs:
           }
           trap rollback_on_failure EXIT
 
+          # Single source of truth: when the production environment does not
+          # provide the ReleaseAgent credentials, read the ones the cluster was
+          # set up with (k8s/setup-cluster.ps1 stores them from .env).
+          if [[ -z "${RELEASE_AGENT_MLFLOW_USERNAME:-}" || -z "${RELEASE_AGENT_MLFLOW_PASSWORD:-}" ]]; then
+            echo "::notice::ReleaseAgent credentials not set in GitHub; reading them from the cluster secret mlops-serving-secrets."
+            read_secret() {
+              kubectl get secret mlops-serving-secrets --namespace mlops \
+                -o "jsonpath={.data.$1}" | base64 --decode
+            }
+            RELEASE_AGENT_MLFLOW_USERNAME="$(read_secret RELEASE_AGENT_MLFLOW_USERNAME)"
+            RELEASE_AGENT_MLFLOW_PASSWORD="$(read_secret RELEASE_AGENT_MLFLOW_PASSWORD)"
+            if [[ -z "$RELEASE_AGENT_MLFLOW_USERNAME" || -z "$RELEASE_AGENT_MLFLOW_PASSWORD" ]]; then
+              echo "::error::ReleaseAgent credentials found neither in GitHub secrets nor in the cluster. Run k8s/setup-cluster.ps1."
+              exit 1
+            fi
+            echo "::add-mask::$RELEASE_AGENT_MLFLOW_PASSWORD"
+            export RELEASE_AGENT_MLFLOW_USERNAME RELEASE_AGENT_MLFLOW_PASSWORD
+          fi
+
           kubectl port-forward service/mlflow 15000:5000 --namespace mlops \
             > "$RT/mlflow-port-forward.log" 2>&1 &
           port_forward_pid=$!
