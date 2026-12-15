@@ -1,0 +1,49 @@
+{
+  "comparison_method": "Same cleaned dataset, stratified split, random seed, RandomForest parameters, and held-out metrics.",
+  "dataset": {
+    "path": "data\\processed\\breast_cancer_cleaned.csv",
+    "sha256": "88e2d0ed93d16101853673d436f941f91678f7b2d38c9ebf6a9cd09b925c2970"
+  },
+  "training_setup": {
+    "model": "RandomForestClassifier",
+    "parameters": {
+      "n_estimators": 100,
+      "max_depth": 5,
+      "random_state": 42
+    },
+    "test_size": 0.2,
+    "stratified_split": true
+  },
+  "agentic": {
+    "run_id": "run_20261208_145922_fa021b5b",
+    "quality_gate": "PASS",
+    "metrics": {
+      "accuracy": 0.956140350877193,
+      "precision_malignant": 0.9512195121951219,
+      "recall_malignant": 0.9285714285714286,
+      "f1_malignant": 0.9397590361445783
+    },
+    "robustness": "PASS",
+    "fairness": "NOT_EVALUATED",
+    "drift": "NOT_TESTED"
+  },
+  "non_agentic": {
+    "method": "Direct scikit-learn training and evaluation",
+    "metrics": {
+      "accuracy": 0.956140350877193,
+      "precision_malignant": 0.9512195121951219,
+      "recall_malignant": 0.9285714285714286,
+      "f1_malignant": 0.9397590361445783
+    },
+    "test_rows": 114,
+    "feature_count": 30
+  },
+  "delta_non_agentic_minus_agentic": {
+    "accuracy": 0.0,
+    "precision_malignant": 0.0,
+    "recall_malignant": 0.0,
+    "f1_malignant": 0.0
+  },
+  "metrics_match": true,
+  "scope_note": "This experiment compares predictive metrics under matched training conditions. It does not benchmark end-to-end execution time or claim that agent orchestration improves model accuracy."
+}

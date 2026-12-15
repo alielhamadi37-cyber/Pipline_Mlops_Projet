@@ -1,0 +1,240 @@
+{
+    "source": "data\\raw\\breast_cancer_downloaded.csv",
+    "initial_shape": [
+        569,
+        32
+    ],
+    "problems": {
+        "missing_values": {
+            "mean radius": 0,
+            "mean texture": 0,
+            "mean perimeter": 0,
+            "mean area": 0,
+            "mean smoothness": 0,
+            "mean compactness": 0,
+            "mean concavity": 0,
+            "mean concave points": 0,
+            "mean symmetry": 0,
+            "mean fractal dimension": 0,
+            "radius error": 0,
+            "texture error": 0,
+            "perimeter error": 0,
+            "area error": 0,
+            "smoothness error": 0,
+            "compactness error": 0,
+            "concavity error": 0,
+            "concave points error": 0,
+            "symmetry error": 0,
+            "fractal dimension error": 0,
+            "worst radius": 0,
+            "worst texture": 0,
+            "worst perimeter": 0,
+            "worst area": 0,
+            "worst smoothness": 0,
+            "worst compactness": 0,
+            "worst concavity": 0,
+            "worst concave points": 0,
+            "worst symmetry": 0,
+            "worst fractal dimension": 0,
+            "target": 0,
+            "diagnosis": 0
+        },
+        "duplicates": 0,
+        "outliers": {
+            "mean radius": {
+                "count": 14,
+                "lower_bound": 5.579999999999999,
+                "upper_bound": 21.9
+            },
+            "mean texture": {
+                "count": 7,
+                "lower_bound": 7.725000000000003,
+                "upper_bound": 30.244999999999997
+            },
+            "mean perimeter": {
+                "count": 13,
+                "lower_bound": 31.775000000000013,
+                "upper_bound": 147.49499999999998
+            },
+            "mean area": {
+                "count": 25,
+                "lower_bound": -123.30000000000001,
+                "upper_bound": 1326.3000000000002
+            },
+            "mean smoothness": {
+                "count": 6,
+                "lower_bound": 0.057975,
+                "upper_bound": 0.133695
+            },
+            "mean compactness": {
+                "count": 16,
+                "lower_bound": -0.03329999999999997,
+                "upper_bound": 0.22861999999999996
+            },
+            "mean concavity": {
+                "count": 18,
+                "lower_bound": -0.12215000000000001,
+                "upper_bound": 0.28241000000000005
+            },
+            "mean concave points": {
+                "count": 10,
+                "lower_bound": -0.060224999999999994,
+                "upper_bound": 0.15453499999999998
+            },
+            "mean symmetry": {
+                "count": 15,
+                "lower_bound": 0.11119999999999995,
+                "upper_bound": 0.24640000000000006
+            },
+            "mean fractal dimension": {
+                "count": 15,
+                "lower_bound": 0.045070000000000006,
+                "upper_bound": 0.07874999999999999
+            },
+            "radius error": {
+                "count": 38,
+                "lower_bound": -0.13735000000000003,
+                "upper_bound": 0.84865
+            },
+            "texture error": {
+                "count": 20,
+                "lower_bound": -0.12625000000000008,
+                "upper_bound": 2.43415
+            },
+            "perimeter error": {
+                "count": 38,
+                "lower_bound": -1.0205,
+                "upper_bound": 5.9835
+            },
+            "area error": {
+                "count": 65,
+                "lower_bound": -23.15999999999999,
+                "upper_bound": 86.19999999999999
+            },
+            "smoothness error": {
+                "count": 30,
+                "lower_bound": 0.0007034999999999993,
+                "upper_bound": 0.012611500000000001
+            },
+            "compactness error": {
+                "count": 28,
+                "lower_bound": -0.015974999999999996,
+                "upper_bound": 0.061505
+            },
+            "concavity error": {
+                "count": 22,
+                "lower_bound": -0.025349999999999998,
+                "upper_bound": 0.08249
+            },
+            "concave points error": {
+                "count": 19,
+                "lower_bound": -0.0029700000000000013,
+                "upper_bound": 0.025318
+            },
+            "symmetry error": {
+                "count": 27,
+                "lower_bound": 0.0026799999999999984,
+                "upper_bound": 0.035960000000000006
+            },
+            "fractal dimension error": {
+                "count": 28,
+                "lower_bound": -0.0012170000000000006,
+                "upper_bound": 0.008023
+            },
+            "worst radius": {
+                "count": 17,
+                "lower_bound": 4.340000000000002,
+                "upper_bound": 27.459999999999997
+            },
+            "worst texture": {
+                "count": 5,
+                "lower_bound": 8.119999999999997,
+                "upper_bound": 42.68
+            },
+            "worst perimeter": {
+                "count": 15,
+                "lower_bound": 22.17499999999999,
+                "upper_bound": 187.335
+            },
+            "worst area": {
+                "count": 35,
+                "lower_bound": -337.7500000000001,
+                "upper_bound": 1937.0500000000002
+            },
+            "worst smoothness": {
+                "count": 7,
+                "lower_bound": 0.07250000000000001,
+                "upper_bound": 0.1901
+            },
+            "worst compactness": {
+                "count": 16,
+                "lower_bound": -0.14065000000000005,
+                "upper_bound": 0.6269500000000001
+            },
+            "worst concavity": {
+                "count": 12,
+                "lower_bound": -0.2881000000000001,
+                "upper_bound": 0.7855000000000001
+            },
+            "worst symmetry": {
+                "count": 23,
+                "lower_bound": 0.14915,
+                "upper_bound": 0.41915
+            },
+            "worst fractal dimension": {
+                "count": 24,
+                "lower_bound": 0.04053,
+                "upper_bound": 0.12301
+            }
+        }
+    },
+    "actions": {
+        "infinite_values": 0,
+        "text_values_cleaned": 0,
+        "empty_columns_removed": [],
+        "duplicates_removed": 0,
+        "missing_values": {},
+        "outliers_capped": {},
+        "constant_columns_removed": []
+    },
+    "great_expectations": {
+        "version": "1.25.0",
+        "success": true,
+        "results": [
+            {
+                "expectation": "ExpectTableRowCountToBeBetween",
+                "success": true
+            },
+            {
+                "expectation": "ExpectTableColumnsToMatchSet",
+                "success": true
+            },
+            {
+                "expectation": "ExpectColumnValuesToNotBeNull",
+                "success": true
+            },
+            {
+                "expectation": "ExpectColumnValuesToBeInSet",
+                "success": true
+            },
+            {
+                "expectation": "ExpectColumnValuesToNotBeNull",
+                "success": true
+            },
+            {
+                "expectation": "ExpectColumnValuesToBeInSet",
+                "success": true
+            }
+        ]
+    },
+    "final_shape": [
+        569,
+        32
+    ],
+    "validation": {
+        "missing_values": 0,
+        "duplicates": 0,
+        "great_expectations": true,
+        "valid": true
+    }
+}

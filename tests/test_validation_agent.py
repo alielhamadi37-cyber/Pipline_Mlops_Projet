@@ -1,5 +1,8 @@
 
 import json
+from importlib import import_module
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import pandas as pd
@@ -184,6 +187,125 @@ def test_fairness_is_not_evaluated_without_trusted_groups(tmp_path):
     assert result["groups"] == []
     assert result["metrics_by_group"] == {}
     assert "caractéristiques médicales" in result["explanation"]
+
+
+def test_drift_is_explicitly_not_tested_without_reference_data(tmp_path):
+    validator = ValidationAgent(report_path=tmp_path / "validation.json")
+
+    result = validator.drift_check(pd.DataFrame({"feature": [1.0, 2.0]}))
+
+    assert result["status"] == "NOT_TESTED"
+    assert result["reference_path"] is None
+
+
+def test_drift_check_rejects_missing_reference_file(tmp_path):
+    cfg = Settings(
+        validation_report_path=tmp_path / "validation.json",
+        drift_reference_data_path=tmp_path / "missing-reference.csv",
+    )
+    validator = ValidationAgent(settings=cfg)
+
+    with pytest.raises(FileNotFoundError, match="Jeu de référence du drift introuvable"):
+        validator.drift_check(pd.DataFrame({"feature": [1.0, 2.0]}))
+
+
+def test_drift_check_uses_evidently_and_detects_shift(tmp_path):
+    try:
+        import_module("evidently")
+    except ImportError as exc:
+        pytest.skip(f"Evidently runtime dependency unavailable: {exc}")
+
+    reference = pd.DataFrame({"feature": [0.0] * 100 + [1.0] * 100})
+    current = pd.DataFrame({"feature": [100.0] * 100 + [101.0] * 100})
+    reference_path = tmp_path / "reference.csv"
+    reference.to_csv(reference_path, index=False)
+    cfg = Settings(
+        validation_report_path=tmp_path / "validation.json",
+        drift_reference_data_path=reference_path,
+        drift_share_threshold=0.25,
+    )
+    validator = ValidationAgent(settings=cfg)
+
+    result = validator.drift_check(current)
+
+    assert result["status"] == "FAIL"
+    assert result["dataset_drift"] is True
+    assert result["share_of_drifted_columns"] > 0.25
+
+
+def test_drift_check_reads_evidently_snapshot_metrics(tmp_path, monkeypatch):
+    reference_path = tmp_path / "reference.csv"
+    pd.DataFrame({"feature": [0.0, 1.0]}).to_csv(reference_path, index=False)
+    cfg = Settings(
+        validation_report_path=tmp_path / "validation.json",
+        drift_reference_data_path=reference_path,
+        drift_share_threshold=0.25,
+    )
+    validator = ValidationAgent(settings=cfg)
+    calls = {}
+
+    class FakeReport:
+        def __init__(self, metrics):
+            calls["metric"] = metrics[0]
+
+        def run(self, current_data, reference_data):
+            calls["current_data"] = current_data
+            calls["reference_data"] = reference_data
+            return SimpleNamespace(
+                dict=lambda: {
+                    "metrics": [
+                        {
+                            "id": "414750e39ed16b64cf4d122526b6e68f",
+                            "metric_name": "DriftedColumnsCount(drift_share=0.25)",
+                            "config": {
+                                "type": "evidently:metric_v2:DriftedColumnsCount",
+                                "drift_share": 0.25,
+                            },
+                            "value": {"count": 1, "share": 1.0},
+                        }
+                    ]
+                }
+            )
+
+    class FakeDataDriftPreset:
+        def __init__(self, drift_share):
+            self.drift_share = drift_share
+
+    evidently_module = ModuleType("evidently")
+    evidently_module.Report = FakeReport
+    presets_module = ModuleType("evidently.presets")
+    presets_module.DataDriftPreset = FakeDataDriftPreset
+    evidently_module.presets = presets_module
+    monkeypatch.setitem(sys.modules, "evidently", evidently_module)
+    monkeypatch.setitem(sys.modules, "evidently.presets", presets_module)
+
+    current = pd.DataFrame({"feature": [100.0, 101.0]})
+    result = validator.drift_check(current)
+
+    assert result["status"] == "FAIL"
+    assert result["dataset_drift"] is True
+    assert calls["metric"].drift_share == 0.25
+    assert calls["current_data"] is current
+    assert calls["reference_data"]["feature"].tolist() == [0.0, 1.0]
+
+
+def test_quality_gate_requests_review_when_required_drift_is_unavailable(tmp_path):
+    cfg = Settings(
+        validation_report_path=tmp_path / "validation.json",
+        drift_required=True,
+    )
+    validator = ValidationAgent(settings=cfg)
+    validator.validate(valid_metrics(), robustness_result={"status": "PASS"})
+
+    report = validator.build_qa_report(
+        candidate_metrics=valid_metrics(),
+        run_id="run-drift-review",
+        robustness_result={"status": "PASS"},
+    )
+
+    assert report["status"] == "REVIEW"
+    assert report["drift"]["status"] == "NOT_TESTED"
+    assert report["accepted"] is False
 
 
 def test_fairness_metricframe_passes_when_groups_have_matching_metrics(tmp_path):

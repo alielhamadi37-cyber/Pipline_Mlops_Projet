@@ -1,12 +1,12 @@
 {
-  "timestamp": "2026-12-05T17:23:23.220064+00:00",
-  "run_id": "run_20261205_172320_adb4e61c",
+  "timestamp": "2026-12-08T14:59:39.111481+00:00",
+  "run_id": "run_20261208_145922_fa021b5b",
   "agent": "ValidationAgent",
   "status": "PASS",
   "accepted": true,
   "metric_validation": {
-    "timestamp": "2026-12-05T17:23:23.220064+00:00",
-    "run_id": "run_20261205_172320_adb4e61c",
+    "timestamp": "2026-12-08T14:59:26.002786+00:00",
+    "run_id": "run_20261208_145922_fa021b5b",
     "agent": "ValidationAgent",
     "dataset_sha256": "88e2d0ed93d16101853673d436f941f91678f7b2d38c9ebf6a9cd09b925c2970",
     "reason": "Tous les seuils requis et les contrôles de robustesse sont satisfaits.",
@@ -43,16 +43,26 @@
     "errors": []
   },
   "champion_comparison": {
-    "champion": null,
+    "champion": {
+      "accuracy": 0.956140350877193,
+      "precision_malignant": 0.9512195121951219,
+      "recall_malignant": 0.9285714285714286,
+      "f1_malignant": 0.9397590361445783
+    },
     "candidate": {
       "accuracy": 0.956140350877193,
       "precision_malignant": 0.9512195121951219,
       "recall_malignant": 0.9285714285714286,
       "f1_malignant": 0.9397590361445783
     },
-    "differences": {},
-    "decision": "NO_CHAMPION",
-    "reason": "Aucun modèle champion n'est disponible."
+    "differences": {
+      "accuracy": 0.0,
+      "precision_malignant": 0.0,
+      "recall_malignant": 0.0,
+      "f1_malignant": 0.0
+    },
+    "decision": "ACCEPT_CANDIDATE",
+    "reason": "Candidat supérieur ou égal sur les métriques disponibles."
   },
   "robustness": {
     "status": "PASS",
@@ -121,14 +131,35 @@
     },
     "original_dataset_unchanged": true
   },
+  "quality_gate": {
+    "status": "PASS",
+    "accepted": true,
+    "fairness_required": false,
+    "reason": "Les contrôles applicables sont évalués; le statut Fairness reste explicite."
+  },
   "fairness": {
-    "status": "NOT_APPLICABLE",
-    "reason": "Le dataset Breast Cancer ne fournit aucune variable sensible métier fiable; aucune analyse de groupe n'est inventée."
+    "status": "NOT_EVALUATED",
+    "evaluation_method": "Fairlearn MetricFrame",
+    "sensitive_feature": null,
+    "groups": [],
+    "metrics_by_group": {},
+    "disparity_metrics": {},
+    "thresholds": {
+      "demographic_parity_difference_max": 0.1,
+      "equalized_odds_difference_max": 0.1
+    },
+    "warnings": [],
+    "explanation": "Aucune variable de groupe démographique fiable n'est fournie. Les caractéristiques médicales ne sont pas utilisées comme substitut."
   },
   "drift": {
     "status": "NOT_TESTED",
-    "reason": "Les données de référence et de comparaison temporelles ne sont pas disponibles.",
-    "data_quality": "Disponible via le rapport Great Expectations",
-    "model_performance": "Disponible via les métriques candidat"
+    "method": "Evidently DataDriftPreset",
+    "reference_path": null,
+    "dataset_drift": null,
+    "share_of_drifted_columns": null,
+    "number_of_drifted_columns": null,
+    "number_of_columns": null,
+    "threshold": 0.3,
+    "reason": "Aucun jeu de référence n'est configuré."
   }
 }

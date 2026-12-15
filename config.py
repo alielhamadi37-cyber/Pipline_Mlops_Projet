@@ -207,6 +207,9 @@ class Settings:
     fairness_required: bool = field(
         default_factory=lambda: _get_bool("FAIRNESS_REQUIRED", False)
     )
+    fairness_sensitive_feature: Optional[str] = field(
+        default_factory=lambda: _get_optional_str("FAIRNESS_SENSITIVE_FEATURE")
+    )
     fairness_min_group_size: int = field(
         default_factory=lambda: _get_int("FAIRNESS_MIN_GROUP_SIZE", 10)
     )
@@ -216,11 +219,27 @@ class Settings:
     fairness_equalized_odds_max: float = field(
         default_factory=lambda: _get_float("FAIRNESS_EQUALIZED_ODDS_MAX", 0.10)
     )
+    drift_reference_data_path: Optional[Path] = field(
+        default_factory=lambda: (
+            Path(value)
+            if (value := _get_optional_str("DRIFT_REFERENCE_DATA_PATH"))
+            else None
+        )
+    )
+    drift_share_threshold: float = field(
+        default_factory=lambda: _get_float("DRIFT_SHARE_THRESHOLD", 0.30)
+    )
+    drift_required: bool = field(
+        default_factory=lambda: _get_bool("DRIFT_REQUIRED", False)
+    )
     human_approval_required: bool = field(
         default_factory=lambda: _get_bool("HUMAN_APPROVAL_REQUIRED", True)
     )
     approval_api_token: Optional[str] = field(
         default_factory=lambda: _get_optional_str("APPROVAL_API_TOKEN")
+    )
+    approval_signing_key: Optional[str] = field(
+        default_factory=lambda: _get_optional_str("APPROVAL_SIGNING_KEY")
     )
 
     # MLflow Tracking & Model Registry

@@ -1,7 +1,15 @@
 
 import logging
+import sys
 
 from orchestration.orchestrator import Orchestrator
+
+
+def configure_console_encoding():
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
 def configure_logging():
@@ -25,6 +33,7 @@ def configure_logging():
 
 def main():
 
+    configure_console_encoding()
     configure_logging()
 
     orchestrator = Orchestrator()

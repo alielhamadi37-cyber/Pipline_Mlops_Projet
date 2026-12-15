@@ -85,6 +85,9 @@ class TrainingAgent:
         self.X_test = None
         self.y_train = None
         self.y_test = None
+        self.sensitive_features = None
+        self.sensitive_features_train = None
+        self.sensitive_features_test = None
 
         self.model = None
         self.y_pred = None
@@ -178,9 +181,27 @@ class TrainingAgent:
 
             return False
 
-        self.X = self.df.drop(
-            columns=["target", "diagnosis"]
-        )
+        feature_columns = ["target", "diagnosis"]
+        sensitive_feature = self.settings.fairness_sensitive_feature
+        if sensitive_feature:
+            if sensitive_feature in feature_columns:
+                raise ValueError(
+                    "La variable sensible ne peut pas être la cible ni son libellé."
+                )
+            if sensitive_feature not in self.df.columns:
+                raise ValueError(
+                    f"La variable sensible configurée est absente du dataset : "
+                    f"{sensitive_feature}"
+                )
+            if self.df[sensitive_feature].isna().any():
+                raise ValueError(
+                    f"La variable sensible contient des valeurs manquantes : "
+                    f"{sensitive_feature}"
+                )
+            self.sensitive_features = self.df[sensitive_feature].copy()
+            feature_columns.append(sensitive_feature)
+
+        self.X = self.df.drop(columns=feature_columns)
 
         self.y = self.df["target"]
 
@@ -210,18 +231,18 @@ class TrainingAgent:
 
             return False
 
-        (
-            self.X_train,
-            self.X_test,
-            self.y_train,
-            self.y_test
-        ) = train_test_split(
-            self.X,
-            self.y,
+        split_inputs = [self.X, self.y]
+        if self.sensitive_features is not None:
+            split_inputs.append(self.sensitive_features)
+        split = train_test_split(
+            *split_inputs,
             test_size=self.test_size,
             random_state=self.random_state,
             stratify=self.y
         )
+        self.X_train, self.X_test, self.y_train, self.y_test = split[:4]
+        if self.sensitive_features is not None:
+            self.sensitive_features_train, self.sensitive_features_test = split[4:]
 
         print("X_train :", self.X_train.shape)
         print("X_test  :", self.X_test.shape)

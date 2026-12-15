@@ -12,8 +12,15 @@ class ReleaseAgent:
 
     def __init__(self, reports_dir: Path, settings: Optional[Settings] = None):
         self.reports_dir = Path(reports_dir)
-        self.approvals = HumanApprovalStore(reports_dir)
         self.settings = settings or get_settings()
+        if self.settings.human_approval_required and not self.settings.approval_signing_key:
+            raise RuntimeError(
+                "APPROVAL_SIGNING_KEY est obligatoire pour vérifier les approbations."
+            )
+        self.approvals = HumanApprovalStore(
+            reports_dir,
+            signing_key=self.settings.approval_signing_key or "",
+        )
 
     def _validate_candidate(self, run_id: str, model_version: Optional[str]):
         state = PipelineState.load(run_id, self.reports_dir)

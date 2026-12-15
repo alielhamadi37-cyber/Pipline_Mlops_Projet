@@ -95,6 +95,40 @@ def test_training_agent_prepare_data_fails_when_columns_missing(tmp_path):
     assert agent.prepare_data() is False
 
 
+def test_sensitive_feature_is_excluded_from_model_and_split_with_targets(tmp_path):
+    cfg = _settings_for_tmp(tmp_path)
+    cfg.fairness_sensitive_feature = "review_group"
+    _make_dataset(cfg.cleaned_data_path)
+    dataset = pd.read_csv(cfg.cleaned_data_path)
+    dataset["review_group"] = ["group-a", "group-b"] * (len(dataset) // 2) + (
+        ["group-a"] if len(dataset) % 2 else []
+    )
+    dataset.to_csv(cfg.cleaned_data_path, index=False)
+
+    agent = TrainingAgent(settings=cfg)
+
+    assert agent.load_dataset() is True
+    assert agent.prepare_data() is True
+    assert "review_group" not in agent.X.columns
+    assert agent.split_data() is True
+    assert agent.sensitive_features_test is not None
+    assert len(agent.sensitive_features_test) == len(agent.y_test)
+    assert set(agent.sensitive_features_test).issubset({"group-a", "group-b"})
+
+
+def test_sensitive_feature_configuration_fails_when_column_is_missing(tmp_path):
+    cfg = _settings_for_tmp(tmp_path)
+    cfg.fairness_sensitive_feature = "unknown_group"
+    _make_dataset(cfg.cleaned_data_path)
+    agent = TrainingAgent(settings=cfg)
+    assert agent.load_dataset() is True
+
+    import pytest
+
+    with pytest.raises(ValueError, match="variable sensible configurée est absente"):
+        agent.prepare_data()
+
+
 def test_training_agent_load_dataset_missing_file(tmp_path):
     cfg = _settings_for_tmp(tmp_path)
     agent = TrainingAgent(settings=cfg)
