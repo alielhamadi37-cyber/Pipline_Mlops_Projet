@@ -24,7 +24,8 @@ Kubernetes **local** (Docker Desktop, type *kind*). Son API n'écoute que sur
 ## 2. Installer le runner auto-hébergé (une seule fois)
 
 GitHub → Settings → Actions → Runners → *New self-hosted runner* → Windows.
-Labels par défaut (`self-hosted`, `Windows`, `X64`), puis lancer `run.cmd`
+Ajouter le label **`mlops-k8s`** lors de `config.cmd` (seul le PC qui héberge
+le cluster doit l'avoir), puis lancer `run.cmd`
 **avec le même utilisateur Windows** que Docker Desktop : le job utilise son
 kubeconfig local (contexte `docker-desktop`). Git Bash doit être installé.
 

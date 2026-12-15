@@ -66,7 +66,9 @@ jobs:
     needs: build
     # Docker Desktop Kubernetes (kind) listens on 127.0.0.1 of the host PC, which
     # GitHub-hosted runners cannot reach: run on the self-hosted runner of that PC.
-    runs-on: [self-hosted, Windows, X64]
+    # The "mlops-k8s" label picks the one PC that hosts the cluster, even when
+    # other self-hosted runners are registered on the repository.
+    runs-on: [self-hosted, Windows, mlops-k8s]
     timeout-minutes: 30
     environment: production
     defaults:
