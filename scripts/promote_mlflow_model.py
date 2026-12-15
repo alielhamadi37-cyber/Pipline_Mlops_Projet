@@ -90,7 +90,13 @@ def promote(client, model_name: str, version: str, run_id: str, alias: str):
             f"not to the approved run {run_id!r}."
         )
     previous = current_alias_version(client, model_name, alias)
+    if previous == str(version):
+        print(f"Alias '{alias}' already points to version {version}.")
+        return previous
     client.set_registered_model_alias(name=model_name, alias=alias, version=version)
+    if current_alias_version(client, model_name, alias) != str(version):
+        restore(client, model_name, alias, previous)
+        raise RuntimeError("MLflow did not retain the approved alias version.")
     return previous
 
 

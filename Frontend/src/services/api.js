@@ -1,4 +1,5 @@
 const API_URL = process.env.REACT_APP_API_URL || '/api'
+const PIPELINE_API_URL = process.env.REACT_APP_PIPELINE_API_URL || '/pipeline-api'
 
 async function request(path, options = {}) {
   const response = await fetch(`${API_URL}${path}`, {
@@ -31,3 +32,22 @@ export const decideApproval = (runId, payload, token) =>
     body: JSON.stringify(payload),
   })
 export const getModelInfo = () => request('/model/info')
+
+export async function uploadDataset(file, token) {
+  const body = new FormData()
+  body.append('file', file)
+  const response = await fetch(`${PIPELINE_API_URL}/datasets`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body,
+  })
+  if (!response.ok) {
+    let message = `Erreur API (${response.status})`
+    try {
+      const result = await response.json()
+      message = result.detail || message
+    } catch (error) {}
+    throw new Error(message)
+  }
+  return response.json()
+}

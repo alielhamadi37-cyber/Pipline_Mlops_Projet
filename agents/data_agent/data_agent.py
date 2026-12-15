@@ -1,5 +1,6 @@
 
 from pathlib import Path
+import shutil
 import hashlib
 import hmac
 
@@ -129,16 +130,13 @@ class DataAgent:
             print(file_hash)
 
             # Upload avec les métadonnées
-            self.s3.upload_file(
-                str(file_path),
-                self.bucket_name,
-                s3_key,
-                ExtraArgs={
-                    "Metadata": {
-                        "sha256": file_hash
-                    }
-                }
-            )
+            with file_path.open("rb") as body:
+                self.s3.put_object(
+                    Bucket=self.bucket_name,
+                    Key=s3_key,
+                    Body=body,
+                    Metadata={"sha256": file_hash},
+                )
 
             print("\nFichier envoyé avec succès !")
             print(f"Bucket : {self.bucket_name}")
@@ -165,12 +163,15 @@ class DataAgent:
             exist_ok=True
         )
 
+        temporary_path = destination.with_name(destination.name + ".part")
         try:
-            self.s3.download_file(
-                self.bucket_name,
-                file_name,
-                str(destination)
+            response = self.s3.get_object(
+                Bucket=self.bucket_name,
+                Key=file_name,
             )
+            with response["Body"] as body, temporary_path.open("wb") as output:
+                shutil.copyfileobj(body, output, length=8192)
+            temporary_path.replace(destination)
 
             print("Téléchargement réussi !")
             print(f"Fichier : {destination}")
@@ -178,6 +179,7 @@ class DataAgent:
             return True
 
         except Exception as error:
+            temporary_path.unlink(missing_ok=True)
             print("Erreur pendant le téléchargement :", error)
             return False
 

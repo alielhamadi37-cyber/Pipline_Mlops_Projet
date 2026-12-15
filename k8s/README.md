@@ -24,14 +24,14 @@ Kubernetes **local** (Docker Desktop, type *kind*). Son API n'écoute que sur
 ## 2. Installer le runner auto-hébergé (une seule fois)
 
 GitHub → Settings → Actions → Runners → *New self-hosted runner* → Windows.
-Lors de `config.cmd`, ajouter le label **`mlops-k8s`**, puis lancer `run.cmd`.
-Git Bash doit être installé (`bash --version`).
+Labels par défaut (`self-hosted`, `Windows`, `X64`), puis lancer `run.cmd`
+**avec le même utilisateur Windows** que Docker Desktop : le job utilise son
+kubeconfig local (contexte `docker-desktop`). Git Bash doit être installé.
 
 ## 3. Secrets de l'environnement GitHub `production`
 
 | Secret | Valeur |
 |---|---|
-| `KUBE_CONFIG_BASE64` | `[Convert]::ToBase64String([IO.File]::ReadAllBytes("$HOME\.kube\config"))` — à refaire si le port du cluster change |
 | `RELEASE_AGENT_MLFLOW_USERNAME` / `_PASSWORD` | mêmes valeurs que dans `.env` |
 | `PIPELINE_REPORT_SYNC_TOKEN` | optionnel (retour de statut vers l'IHM) |
 

@@ -1,0 +1,38 @@
+{
+    "timestamp": "2026-12-15T10:19:03.300294+00:00",
+    "run_id": "run_20261215_101850_06abeb95",
+    "agent": "ValidationAgent",
+    "dataset_sha256": "7e648bff8364faa1e4705f4fd07d5bcd854fe34f78d9a56ee769cde8f0f7893e",
+    "reason": "Tous les seuils requis et les contrôles de robustesse sont satisfaits.",
+    "status": "ACCEPTED",
+    "accepted": true,
+    "thresholds": {
+        "accuracy": 0.9,
+        "precision_malignant": 0.9,
+        "recall_malignant": 0.9,
+        "f1_malignant": 0.9
+    },
+    "metrics": {
+        "accuracy": {
+            "value": 0.956140350877193,
+            "threshold": 0.9,
+            "passed": true
+        },
+        "precision_malignant": {
+            "value": 0.9512195121951219,
+            "threshold": 0.9,
+            "passed": true
+        },
+        "recall_malignant": {
+            "value": 0.9285714285714286,
+            "threshold": 0.9,
+            "passed": true
+        },
+        "f1_malignant": {
+            "value": 0.9397590361445783,
+            "threshold": 0.9,
+            "passed": true
+        }
+    },
+    "errors": []
+}

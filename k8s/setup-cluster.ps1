@@ -112,6 +112,9 @@ $servingSecret = @{
     S3_BUCKET                     = $bucket
     MLFLOW_ARTIFACTS_BUCKET       = $artifactsBucket
 }
+foreach ($optional in "GITHUB_RELEASE_TOKEN", "DATA_UPLOAD_API_TOKEN", "DATA_UPLOAD_MAX_BYTES") {
+    if ($envValues[$optional]) { $servingSecret[$optional] = $envValues[$optional] }
+}
 $syncToken = if ($PipelineReportSyncToken) { $PipelineReportSyncToken } else { $envValues["PIPELINE_REPORT_SYNC_TOKEN"] }
 if ($syncToken) { $servingSecret["PIPELINE_REPORT_SYNC_TOKEN"] = $syncToken }
 Set-Secret "mlops-serving-secrets" $servingSecret

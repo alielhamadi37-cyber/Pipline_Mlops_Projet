@@ -37,6 +37,7 @@ ROLE_PERMISSIONS = {
     ),
     "serving": (
         ("workspace", "*", "USE"),
+        ("experiment", "*", "READ"),
         ("registered_model", "*", "READ"),
         ("registered_model_version", "*", "READ"),
     ),

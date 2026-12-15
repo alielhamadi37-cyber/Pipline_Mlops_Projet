@@ -62,6 +62,7 @@ def test_orchestrator_full_run_success(tmp_path, monkeypatch):
     fake_data_agent.download_and_verify_file.side_effect = fake_download_and_verify
 
     monkeypatch.setattr(orch_module, "DataAgent", lambda settings=None: fake_data_agent)
+    monkeypatch.setattr(Orchestrator, "_get_champion_metrics", lambda self: None)
     monkeypatch.setattr(
         orch_module.TrainingAgent,
         "log_to_mlflow",
@@ -104,6 +105,7 @@ def test_orchestrator_stops_when_validation_rejects(tmp_path, monkeypatch):
     fake_data_agent.download_and_verify_file.return_value = True
 
     monkeypatch.setattr(orch_module, "DataAgent", lambda settings=None: fake_data_agent)
+    monkeypatch.setattr(Orchestrator, "_get_champion_metrics", lambda self: None)
 
     orchestrator = Orchestrator(settings=cfg)
     assert orchestrator.run() is False

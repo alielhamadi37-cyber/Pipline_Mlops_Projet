@@ -1,5 +1,5 @@
 {
-    "source": "data\\raw\\breast_cancer_downloaded.csv",
+    "source": "data/raw/breast_cancer_downloaded.csv",
     "initial_shape": [
         569,
         32

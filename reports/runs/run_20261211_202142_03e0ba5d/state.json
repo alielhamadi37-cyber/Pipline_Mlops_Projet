@@ -1,0 +1,19 @@
+{
+  "run_id": "run_20261211_202142_03e0ba5d",
+  "status": "FAILED",
+  "dataset_id": null,
+  "dataset_sha256": null,
+  "storage_key": null,
+  "current_agent": "Orchestrator",
+  "completed_agents": [],
+  "failed_agent": "Orchestrator",
+  "model_version": null,
+  "metrics": {},
+  "quality_gate_status": "PENDING",
+  "approval_status": "NOT_REQUESTED",
+  "created_at": "2026-12-11T20:21:42.529648+00:00",
+  "updated_at": "2026-12-11T20:21:50.775317+00:00",
+  "errors": [
+    "Téléchargement du dataset échoué."
+  ]
+}

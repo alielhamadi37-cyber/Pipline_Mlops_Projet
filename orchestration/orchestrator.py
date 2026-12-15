@@ -2,6 +2,7 @@
 from datetime import datetime
 from pathlib import Path
 import json
+import gc
 import logging
 import shutil
 import subprocess
@@ -28,7 +29,12 @@ class Orchestrator:
     les dépendances et les erreurs.
     """
 
-    def __init__(self, settings: Settings | None = None):
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        raw_dataset_name: str | None = None,
+        run_id: str | None = None,
+    ):
 
         self.settings = settings or get_settings()
 
@@ -36,7 +42,7 @@ class Orchestrator:
         # 1. CONFIGURATION DES CHEMINS
         # ==========================================
 
-        self.raw_dataset_name = self.settings.raw_dataset_name
+        self.raw_dataset_name = raw_dataset_name or self.settings.raw_dataset_name
 
         self.raw_data = Path(self.settings.raw_data_path)
 
@@ -59,7 +65,7 @@ class Orchestrator:
         # 2. IDENTIFIANT UNIQUE DU PIPELINE
         # ==========================================
 
-        self.run_id = (
+        self.run_id = run_id or (
             f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_"
             f"{uuid.uuid4().hex[:8]}"
         )
@@ -69,7 +75,18 @@ class Orchestrator:
         self.dataset_id = None
         self.dataset_version = None
         self.state = PipelineState(run_id=self.run_id)
+        self.state.dataset_id = Path(self.raw_dataset_name).name
+        self.state.storage_key = self.raw_dataset_name
         self.audit = AuditLog(run_id=self.run_id, reports_dir=self.settings.reports_dir)
+
+    def _agent_started(self, agent: str) -> None:
+        self.state.set_agent_status(agent, "IN_PROGRESS")
+        self.state.save(self.settings.reports_dir)
+
+    def _agent_completed(self, agent: str) -> None:
+        self.state.set_agent_status(agent, "COMPLETED")
+        self.state.mark_completed(agent)
+        self.state.save(self.settings.reports_dir)
 
     # ==========================================
     # JOURNALISATION DES ETAPES
@@ -193,6 +210,8 @@ class Orchestrator:
             "SUCCESS",
             metadata={"quality_report": str(self.quality_report)},
         )
+        del quality_agent
+        gc.collect()
 
     # ==========================================
     # 3. VERSIONING ET INTEGRITE
@@ -608,16 +627,7 @@ class Orchestrator:
                 commit = result.stdout.strip()
                 return commit or None
         except Exception as exc:
-            self.state.mark_failed("Orchestrator", str(exc))
-            self.state.save(self.settings.reports_dir)
-            self.audit.record(
-                "Orchestrator",
-                "pipeline",
-                "error",
-                "FAILED",
-                reason=str(exc),
-            )
-            pass
+            logger.warning("Commit Git indisponible pour ce run : %s", exc)
         return None
 
     # ==========================================
@@ -708,22 +718,27 @@ class Orchestrator:
 
             # ETAPE 1 : DATA AGENT
 
+            self._agent_started("DataAgent")
             data_agent = self._run_data_agent()
 
             # ETAPE 2 : DATA QUALITY
 
+            self._agent_started("DataQuality")
             self._run_data_quality()
+            self._agent_completed("DataQuality")
 
             # ETAPE 3 : VERSIONING ET INTEGRITE
 
             self._version_and_verify_data(
                 data_agent
             )
+            self._agent_completed("DataAgent")
 
             # ETAPE 4 : TRAINING AGENT
 
+            self._agent_started("TrainingAgent")
             training_agent = self._run_training()
-            self.state.mark_completed("TrainingAgent")
+            self._agent_completed("TrainingAgent")
             self.state.metrics = training_agent.metrics
             self.state.save(self.settings.reports_dir)
             self.audit.record(
@@ -736,9 +751,11 @@ class Orchestrator:
 
             # ETAPE 5 : VALIDATION AGENT
 
+            self._agent_started("ValidationAgent")
             self._run_validation(
                 training_agent
             )
+            self._agent_completed("ValidationAgent")
 
             # SAUVEGARDE APRES VALIDATION
 
@@ -748,13 +765,17 @@ class Orchestrator:
 
             # ETAPE 6 : MLFLOW
 
+            self._agent_started("MLflowAgent")
             self._run_mlflow(
                 training_agent
             )
+            self._agent_completed("MLflowAgent")
             self.state.model_version = training_agent.registered_model_version
             self.state.quality_gate_status = "ACCEPTED"
             if self.settings.human_approval_required:
                 self.state.approval_status = "WAITING_APPROVAL"
+                self.state.agent_statuses["HumanApproval"] = "WAITING_APPROVAL"
+                self.state.agent_statuses["ReleaseAgent"] = "BLOCKED_BY_APPROVAL"
                 self.state.transition("PENDING_APPROVAL")
                 self.state.save(self.settings.reports_dir)
                 self.audit.record(
@@ -771,6 +792,8 @@ class Orchestrator:
                 return True
 
             self.state.transition("COMPLETED")
+            self.state.agent_statuses["HumanApproval"] = "NOT_REQUIRED"
+            self.state.agent_statuses["ReleaseAgent"] = "NOT_STARTED"
             self.state.save(self.settings.reports_dir)
             self.audit.record(
                 "Orchestrator",
@@ -816,14 +839,9 @@ class Orchestrator:
                 "Pipeline arrêté. Run ID : %s",
                 self.run_id
             )
-            if self.state.status in {
-                "CREATED",
-                "RUNNING",
-                "VALIDATING",
-                "APPROVED",
-                "REJECTED",
-            }:
-                self.state.mark_failed("Orchestrator", str(exc))
+            if self.state.status not in {"PENDING_APPROVAL", "COMPLETED"}:
+                failed_agent = self.state.current_agent or "Orchestrator"
+                self.state.mark_failed(failed_agent, str(exc))
                 self.state.save(self.settings.reports_dir)
                 self.audit.record(
                     "Orchestrator",

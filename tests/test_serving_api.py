@@ -83,6 +83,42 @@ def test_model_loader_prefers_mlflow_registry_alias(tmp_path, monkeypatch):
     assert loaded.uri == "models:/BreastCancerRandomForest@champion"
 
 
+def test_model_loader_uses_approved_pinned_version_when_configured(
+    tmp_path,
+    monkeypatch,
+):
+    cfg = Settings(
+        mlflow_tracking_uri="http://127.0.0.1:5000",
+        mlflow_model_name="BreastCancerRandomForest",
+        mlflow_model_alias="champion",
+        mlflow_model_version="7",
+        model_local_path=tmp_path / "missing.joblib",
+        allow_local_model_fallback=False,
+    )
+    loader = ModelRegistryLoader(settings=cfg)
+    fake_model = MagicMock()
+    fake_mlflow = MagicMock()
+    fake_client = MagicMock()
+    fake_client.get_model_version.return_value = SimpleNamespace(
+        version="7",
+        run_id="run-approved",
+    )
+    fake_mlflow.MlflowClient.return_value = fake_client
+    fake_mlflow.sklearn.load_model.return_value = fake_model
+    monkeypatch.setattr(loader, "_get_mlflow", lambda: fake_mlflow)
+
+    loaded = loader.load()
+
+    assert loaded.version == "7"
+    assert loaded.run_id == "run-approved"
+    assert loaded.uri == "models:/BreastCancerRandomForest/7"
+    fake_client.get_model_version.assert_called_once_with(
+        "BreastCancerRandomForest",
+        "7",
+    )
+    fake_client.get_model_version_by_alias.assert_not_called()
+
+
 def test_model_loader_refuses_latest_version_when_alias_missing(
     tmp_path,
     monkeypatch,
@@ -271,6 +307,10 @@ def test_dashboard_lists_and_approves_existing_run(tmp_path, monkeypatch):
         reports_dir=tmp_path,
         approval_api_token="test-token",
         approval_signing_key=APPROVAL_SIGNING_KEY,
+        github_release_token="test-github-token",
+        github_release_repository="owner/repo",
+        github_release_ref="main",
+        github_release_workflow="release.yml",
     )
     fake_loader = MagicMock()
     app = create_app(settings=cfg, loader=fake_loader)
@@ -293,19 +333,18 @@ def test_dashboard_lists_and_approves_existing_run(tmp_path, monkeypatch):
         "/dashboard/runs/{run_id}/approval",
         "POST",
     )
-    promote_model = MagicMock(
-        return_value={"promoted": True, "alias": "champion", "model_version": "1"}
+    dispatch_release = MagicMock(
+        return_value={
+            "dispatched": True,
+            "status": "QUEUED",
+            "model_version": "1",
+        }
     )
-    monkeypatch.setattr(ReleaseAgent, "promote_approved_model", promote_model)
-    promoted_model = LoadedModel(
-        model=MagicMock(),
-        source="mlflow_registry",
-        model_name="BreastCancerRandomForest",
-        model_alias="champion",
-        version="1",
-        run_id=run_id,
+    monkeypatch.setattr(
+        ReleaseAgent,
+        "dispatch_approved_deployment",
+        dispatch_release,
     )
-    fake_loader.load.return_value = promoted_model
 
     # Vérifier qu'une approbation sans authentification est refusée.
     with pytest.raises(HTTPException) as auth_error:
@@ -333,10 +372,10 @@ def test_dashboard_lists_and_approves_existing_run(tmp_path, monkeypatch):
 
     assert approval_res["approval"]["status"] == "APPROVED"
     assert approval_res["state"]["approval_status"] == "APPROVED"
-    assert approval_res["promotion"]["promoted"] is True
-    assert approval_res["promotion"]["serving_reloaded"] is True
-    assert app.state.loaded_model is promoted_model
-    promote_model.assert_called_once_with(run_id=run_id, model_version="1")
+    assert approval_res["deployment"]["dispatched"] is True
+    assert approval_res["deployment"]["status"] == "QUEUED"
+    assert not hasattr(app.state, "loaded_model")
+    dispatch_release.assert_called_once_with(run_id=run_id, model_version="1")
 
     history = _get_endpoint(app, "/approvals", "GET")()
     assert history["history"][0]["status"] == "APPROVED"
@@ -378,3 +417,64 @@ def test_approval_rejected_when_run_is_not_waiting(tmp_path):
         )
 
     assert error.value.status_code == 409
+
+
+def test_pipeline_report_sync_imports_approved_candidate(tmp_path):
+    import asyncio
+    import io
+    import json
+    import zipfile
+
+    run_id = "run-sync-test"
+    token = "pipeline-report-sync-test-token-32-bytes"
+    state = {
+        "run_id": run_id,
+        "status": "PENDING_APPROVAL",
+        "approval_status": "WAITING_APPROVAL",
+        "quality_gate_status": "ACCEPTED",
+        "model_version": "12",
+        "dataset_sha256": "a" * 64,
+    }
+    qa_report = {
+        "run_id": run_id,
+        "status": "PASS",
+        "quality_gate": {"status": "PASS"},
+    }
+    archive_bytes = io.BytesIO()
+    with zipfile.ZipFile(archive_bytes, "w") as archive:
+        archive.writestr("state.json", json.dumps(state))
+        archive.writestr("qa_report.json", json.dumps(qa_report))
+        archive.writestr("manifest.json", json.dumps({"run_id": run_id}))
+
+    class FakeRequest:
+        async def stream(self):
+            yield archive_bytes.getvalue()
+
+    app = create_app(
+        settings=Settings(
+            reports_dir=tmp_path,
+            pipeline_report_sync_token=token,
+        ),
+        loader=MagicMock(),
+    )
+    endpoint = _get_endpoint(
+        app,
+        "/internal/pipeline-runs/{run_id}/sync",
+        "POST",
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(endpoint(run_id, FakeRequest(), "Bearer wrong-token"))
+    assert exc_info.value.status_code == 403
+
+    result = asyncio.run(endpoint(run_id, FakeRequest(), f"Bearer {token}"))
+    assert result == {
+        "synced": True,
+        "already_present": False,
+        "run_id": run_id,
+    }
+    assert (tmp_path / "runs" / run_id / "state.json").is_file()
+    assert (tmp_path / "runs" / run_id / "qa_report.json").is_file()
+
+    retry = asyncio.run(endpoint(run_id, FakeRequest(), f"Bearer {token}"))
+    assert retry["already_present"] is True

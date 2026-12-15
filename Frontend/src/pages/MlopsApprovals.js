@@ -19,10 +19,10 @@ function MlopsApprovals() {
     setMessage('')
     decideApproval(runId, { approver, decision, reason }, token)
       .then((result) => {
-        const promotion = result.promotion
+        const deployment = result.deployment
         setMessage(
-          promotion?.promoted
-            ? `Décision ${decision} enregistrée : le modèle v${promotion.model_version} est promu sur l’alias ${promotion.alias}.`
+          deployment?.dispatched
+            ? `Décision ${decision} enregistrée : le déploiement du modèle v${deployment.model_version} est transmis à GitHub Actions (statut ${deployment.status}).`
             : `Décision ${decision} enregistrée côté serveur.`
         )
         load()

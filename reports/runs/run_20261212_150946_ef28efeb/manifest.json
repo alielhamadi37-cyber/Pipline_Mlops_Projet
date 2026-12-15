@@ -1,0 +1,9 @@
+{
+    "run_id": "run_20261212_150946_ef28efeb",
+    "created_at": "2026-12-12T15:09:57.103893",
+    "dataset_name": "breast_cancer_cleaned.csv",
+    "sha256": "7e648bff8364faa1e4705f4fd07d5bcd854fe34f78d9a56ee769cde8f0f7893e",
+    "storage_key": "sha256/7e648bff8364faa1e4705f4fd07d5bcd854fe34f78d9a56ee769cde8f0f7893e/breast_cancer_cleaned.csv",
+    "quality_report": "runs/run_20261212_150946_ef28efeb/quality_report.json",
+    "versioning_method": "SHA-256"
+}

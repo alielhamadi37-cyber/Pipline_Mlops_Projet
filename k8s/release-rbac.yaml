@@ -51,7 +51,6 @@ rules:
       - get
       - list
       - watch
-  # kubectl port-forward (MLflow promotion + Serving callback) needs this.
   - apiGroups:
       - ""
     resources:

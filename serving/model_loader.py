@@ -53,10 +53,15 @@ class ModelRegistryLoader:
             client = mlf.MlflowClient(tracking_uri=self.settings.mlflow_tracking_uri)
 
             try:
-                mv = client.get_model_version_by_alias(model_name, alias)
-                version = str(mv.version)
+                if self.settings.mlflow_model_version:
+                    version = self.settings.mlflow_model_version
+                    mv = client.get_model_version(model_name, version)
+                    uri = f"models:/{model_name}/{version}"
+                else:
+                    mv = client.get_model_version_by_alias(model_name, alias)
+                    version = str(mv.version)
+                    uri = f"models:/{model_name}@{alias}"
                 run_id = mv.run_id
-                uri = f"models:/{model_name}@{alias}"
                 model = mlf.sklearn.load_model(uri)
                 return LoadedModel(
                     model=model,

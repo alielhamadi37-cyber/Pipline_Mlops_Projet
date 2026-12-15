@@ -13,6 +13,8 @@ class FakeClient:
         self.deleted = []
 
     def get_model_version_by_alias(self, name, alias):
+        if self.alias_calls:
+            return SimpleNamespace(version=self.alias_calls[-1][2])
         if self.current_version is None:
             raise Exception("RESOURCE_DOES_NOT_EXIST: alias not found")
         return SimpleNamespace(version=self.current_version)
@@ -72,6 +74,12 @@ def test_promote_returns_previous_alias_version():
     client = FakeClient("run_ok", current_version="15")
     previous = promote_script.promote(client, "M", "16", "run_ok", "champion")
     assert previous == "15"
+
+
+def test_promote_is_idempotent():
+    client = FakeClient("run_ok", current_version="16")
+    promote_script.promote(client, "M", "16", "run_ok", "champion")
+    assert client.alias_calls == []
 
 
 def test_promote_first_release_has_no_previous_version():

@@ -1,0 +1,2 @@
+{"event_id": "cb29d1cd-1db3-4aa2-9c89-1e6745660b18", "run_id": "run_20261211_202142_03e0ba5d", "timestamp": "2026-12-11T20:21:42.606975+00:00", "agent": "Orchestrator", "event_type": "pipeline", "action": "start", "status": "STARTED", "reason": "", "metadata": {}}
+{"event_id": "0bb369aa-f8be-4255-8c2b-a7fcfaf8481e", "run_id": "run_20261211_202142_03e0ba5d", "timestamp": "2026-12-11T20:21:50.796311+00:00", "agent": "Orchestrator", "event_type": "pipeline", "action": "error", "status": "FAILED", "reason": "Téléchargement du dataset échoué.", "metadata": {}}
