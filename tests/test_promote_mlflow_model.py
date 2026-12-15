@@ -6,9 +6,19 @@ from scripts import promote_mlflow_model as promote_script
 
 
 class FakeClient:
-    def __init__(self, pipeline_run_id):
+    def __init__(self, pipeline_run_id, current_version=None):
         self.pipeline_run_id = pipeline_run_id
+        self.current_version = current_version
         self.alias_calls = []
+        self.deleted = []
+
+    def get_model_version_by_alias(self, name, alias):
+        if self.current_version is None:
+            raise Exception("RESOURCE_DOES_NOT_EXIST: alias not found")
+        return SimpleNamespace(version=self.current_version)
+
+    def delete_registered_model_alias(self, name, alias):
+        self.deleted.append((name, alias))
 
     def get_model_version(self, name, version):
         return SimpleNamespace(run_id="mlflow-run-1", name=name, version=version)
@@ -56,3 +66,22 @@ def test_read_inputs_defaults():
     )
     assert inputs["alias"] == "champion"
     assert inputs["model_name"] == "BreastCancerRandomForest"
+
+
+def test_promote_returns_previous_alias_version():
+    client = FakeClient("run_ok", current_version="15")
+    previous = promote_script.promote(client, "M", "16", "run_ok", "champion")
+    assert previous == "15"
+
+
+def test_promote_first_release_has_no_previous_version():
+    client = FakeClient("run_ok")
+    assert promote_script.promote(client, "M", "16", "run_ok", "champion") is None
+
+
+def test_restore_points_alias_back_or_removes_it():
+    client = FakeClient("run_ok")
+    promote_script.restore(client, "M", "champion", "15")
+    assert client.alias_calls == [("M", "champion", "15")]
+    promote_script.restore(client, "M", "champion", None)
+    assert client.deleted == [("M", "champion")]
