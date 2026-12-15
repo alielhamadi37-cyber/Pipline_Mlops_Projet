@@ -2,6 +2,15 @@ name: Release Serving to Kubernetes
 
 on:
   workflow_dispatch:
+    inputs:
+      run_id:
+        description: Approved pipeline run ID
+        required: true
+        type: string
+      model_version:
+        description: Approved MLflow model version
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -57,6 +66,9 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     environment: production
+    concurrency:
+      group: mlops-serving-production
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: read
@@ -75,20 +87,151 @@ jobs:
           mkdir -p "$HOME/.kube"
           printf '%s' "$KUBE_CONFIG_BASE64" | base64 --decode > "$HOME/.kube/config"
           chmod 600 "$HOME/.kube/config"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install MLflow client
+        run: python -m pip install "mlflow==3.18.0"
       - name: Apply serving resources
         env:
           IMAGE: ${{ needs.build.outputs.image }}
+          RUN_ID: ${{ inputs.run_id }}
+          MODEL_VERSION: ${{ inputs.model_version }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          sed "s|ghcr.io/OWNER/REPOSITORY/serving:latest|$IMAGE|g" k8s/serving.yaml \
-            | kubectl apply --namespace mlops -f -
-      - name: Wait for rollout and roll back on failure
-        run: |
-          if kubectl rollout status deployment/mlops-serving --namespace mlops --timeout=180s; then
-            echo "Serving rollout completed."
-          else
-            echo "::error::Serving rollout failed; attempting to restore the previous revision."
-            if ! kubectl rollout undo deployment/mlops-serving --namespace mlops; then
-              echo "::error::Automatic rollback failed; inspect the deployment and restore it manually."
-            fi
+          if [[ ! "$RUN_ID" =~ ^[A-Za-z0-9._-]{1,63}$ ]]; then
+            echo "::error::Invalid approved pipeline run ID."
             exit 1
           fi
+          if [[ ! "$MODEL_VERSION" =~ ^[0-9]{1,20}$ ]]; then
+            echo "::error::Invalid MLflow model version."
+            exit 1
+          fi
+          sed \
+            -e "s|ghcr.io/OWNER/REPOSITORY/serving:latest|$IMAGE|g" \
+            -e "s|OWNER/REPOSITORY|$GITHUB_REPOSITORY|g" \
+            -e "s|__APPROVED_MODEL_VERSION__|$MODEL_VERSION|g" \
+            -e "s|__APPROVED_RUN_ID__|$RUN_ID|g" \
+            k8s/serving.yaml \
+            | kubectl apply --namespace mlops -f -
+      - name: Roll out approved model and promote registry alias
+        id: rollout
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          MODEL_VERSION: ${{ inputs.model_version }}
+          MLFLOW_TRACKING_URI: http://127.0.0.1:5000
+          RELEASE_AGENT_MLFLOW_USERNAME: ${{ secrets.RELEASE_AGENT_MLFLOW_USERNAME }}
+          RELEASE_AGENT_MLFLOW_PASSWORD: ${{ secrets.RELEASE_AGENT_MLFLOW_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          deployment_started=false
+          port_forward_pid=""
+          rollback_on_failure() {
+            status=$?
+            if [[ -n "$port_forward_pid" ]]; then
+              kill "$port_forward_pid" 2>/dev/null || true
+              wait "$port_forward_pid" 2>/dev/null || true
+            fi
+            if [[ "$status" -ne 0 && "$deployment_started" == true ]]; then
+              echo "::error::Release failed; attempting to restore the previous Serving revision."
+              if ! kubectl rollout undo deployment/mlops-serving --namespace mlops; then
+                echo "::error::Automatic rollback failed; inspect the deployment and restore it manually."
+              fi
+            fi
+            exit "$status"
+          }
+          trap rollback_on_failure EXIT
+
+          deployment_started=true
+          kubectl rollout status deployment/mlops-serving --namespace mlops --timeout=180s
+
+          kubectl port-forward service/mlflow 5000:5000 --namespace mlops \
+            > "$RUNNER_TEMP/mlflow-port-forward.log" 2>&1 &
+          port_forward_pid=$!
+          mlflow_ready=false
+          for attempt in {1..30}; do
+            if ! kill -0 "$port_forward_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/mlflow-port-forward.log"
+              echo "::error::MLflow port-forward exited before becoming ready."
+              exit 1
+            fi
+            if curl --silent --fail http://127.0.0.1:5000/health >/dev/null; then
+              mlflow_ready=true
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$mlflow_ready" != true ]]; then
+            cat "$RUNNER_TEMP/mlflow-port-forward.log"
+            echo "::error::MLflow did not become reachable through the cluster port-forward."
+            exit 1
+          fi
+
+          APPROVED_PIPELINE_RUN_ID="$RUN_ID" \
+            APPROVED_MODEL_VERSION="$MODEL_VERSION" \
+            python scripts/promote_mlflow_model.py
+
+          deployment_started=false
+          kill "$port_forward_pid"
+          wait "$port_forward_pid" 2>/dev/null || true
+          port_forward_pid=""
+          trap - EXIT
+          echo "Approved run $RUN_ID deployed and MLflow alias promoted to version $MODEL_VERSION."
+      - name: Report ReleaseAgent completion to Serving
+        if: always()
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          RELEASE_OUTCOME: ${{ steps.rollout.outcome }}
+          PIPELINE_REPORT_SYNC_TOKEN: ${{ secrets.PIPELINE_REPORT_SYNC_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          if [[ -z "$PIPELINE_REPORT_SYNC_TOKEN" ]]; then
+            echo "::warning::PIPELINE_REPORT_SYNC_TOKEN is missing; the release result cannot be reflected in the IHM."
+            exit 0
+          fi
+          release_status=COMPLETED
+          if [[ "$RELEASE_OUTCOME" != "success" ]]; then
+            release_status=FAILED
+          fi
+          kubectl port-forward service/mlops-serving 8000:8000 --namespace mlops \
+            > "$RUNNER_TEMP/serving-port-forward.log" 2>&1 &
+          port_forward_pid=$!
+          cleanup() {
+            kill "$port_forward_pid" 2>/dev/null || true
+            wait "$port_forward_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          ready=false
+          for attempt in {1..30}; do
+            if ! kill -0 "$port_forward_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/serving-port-forward.log"
+              break
+            fi
+            if curl --silent --fail http://127.0.0.1:8000/health >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$ready" != true ]]; then
+            echo "::warning::Serving callback endpoint is unavailable; the IHM will retain DISPATCHED status."
+            exit 0
+          fi
+          RELEASE_STATUS="$release_status" RUN_ID="$RUN_ID" \
+            python - "$RUNNER_TEMP/release-status.json" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          Path(sys.argv[1]).write_text(json.dumps({
+              "status": os.environ["RELEASE_STATUS"],
+              "detail": "GitHub Actions release workflow outcome: " + os.environ["RELEASE_STATUS"],
+          }), encoding="utf-8")
+          PY
+          curl --silent --show-error --fail \
+            -X POST "http://127.0.0.1:8000/internal/pipeline-runs/$RUN_ID/release-status" \
+            -H "Authorization: Bearer $PIPELINE_REPORT_SYNC_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data-binary "@$RUNNER_TEMP/release-status.json" || \
+            echo "::warning::Serving did not accept the release status callback; the IHM will retain DISPATCHED status."
