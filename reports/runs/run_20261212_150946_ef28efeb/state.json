@@ -1,0 +1,24 @@
+{
+  "run_id": "run_20261212_150946_ef28efeb",
+  "status": "PENDING_APPROVAL",
+  "dataset_id": "breast_cancer_cleaned",
+  "dataset_sha256": "7e648bff8364faa1e4705f4fd07d5bcd854fe34f78d9a56ee769cde8f0f7893e",
+  "storage_key": "sha256/7e648bff8364faa1e4705f4fd07d5bcd854fe34f78d9a56ee769cde8f0f7893e/breast_cancer_cleaned.csv",
+  "current_agent": null,
+  "completed_agents": [
+    "TrainingAgent"
+  ],
+  "failed_agent": null,
+  "model_version": "9",
+  "metrics": {
+    "accuracy": 0.956140350877193,
+    "precision_malignant": 0.9512195121951219,
+    "recall_malignant": 0.9285714285714286,
+    "f1_malignant": 0.9397590361445783
+  },
+  "quality_gate_status": "ACCEPTED",
+  "approval_status": "WAITING_APPROVAL",
+  "created_at": "2026-12-12T15:09:46.726889+00:00",
+  "updated_at": "2026-12-12T15:11:21.627347+00:00",
+  "errors": []
+}

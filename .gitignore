@@ -30,3 +30,7 @@ coverage.xml
 # ==========================================
 .env.*
 !.env.example
+
+# Cluster credentials must never be committed
+kubeconfig*
+*.kubeconfig

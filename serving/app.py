@@ -1,13 +1,16 @@
 from contextlib import asynccontextmanager
+import io
 import hmac
 import logging
 import json
 from pathlib import Path
+import tempfile
 import re
+import zipfile
 from typing import Optional
 from urllib.request import urlopen
 
-from fastapi import FastAPI, Header, HTTPException, status
+from fastapi import FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -29,6 +32,11 @@ class ApprovalRequest(BaseModel):
     approver: str = Field(min_length=1)
     decision: str
     reason: str = ""
+
+
+class ReleaseStatusRequest(BaseModel):
+    status: str
+    detail: str = ""
 
 logger = logging.getLogger(__name__)
 
@@ -343,6 +351,131 @@ def create_app(
             "approval": approval,
         }
 
+
+    @application.post("/internal/pipeline-runs/{run_id}/sync", tags=["Pipeline"])
+    async def sync_pipeline_run(
+        run_id: str,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+    ) -> dict:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,63}", run_id):
+            raise HTTPException(status_code=404, detail="Execution not found")
+        if not cfg.pipeline_report_sync_token:
+            raise HTTPException(
+                status_code=503,
+                detail="Pipeline report sync is not configured.",
+            )
+        expected = f"Bearer {cfg.pipeline_report_sync_token}"
+        if not authorization or not hmac.compare_digest(authorization, expected):
+            raise HTTPException(status_code=403, detail="Invalid pipeline sync token")
+
+        max_bytes = 10 * 1024 * 1024
+        payload_buffer = bytearray()
+        async for chunk in request.stream():
+            if len(payload_buffer) + len(chunk) > max_bytes:
+                raise HTTPException(status_code=413, detail="Invalid archive size")
+            payload_buffer.extend(chunk)
+        payload = bytes(payload_buffer)
+        if not payload:
+            raise HTTPException(status_code=413, detail="Invalid archive size")
+
+        allowed_files = {
+            "state.json",
+            "qa_report.json",
+            "validation_report.json",
+            "quality_report.json",
+            "manifest.json",
+            "audit.jsonl",
+        }
+        try:
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                entries = archive.infolist()
+                names = [entry.filename for entry in entries]
+                if (
+                    not entries
+                    or len(entries) > len(allowed_files)
+                    or len(names) != len(set(names))
+                    or any(name not in allowed_files for name in names)
+                    or sum(entry.file_size for entry in entries) > max_bytes
+                ):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Archive contains invalid run files.",
+                    )
+                files = {entry.filename: archive.read(entry) for entry in entries}
+        except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid ZIP archive.") from exc
+
+        if not {"state.json", "qa_report.json"}.issubset(files):
+            raise HTTPException(status_code=400, detail="Required run files are missing.")
+        try:
+            state = json.loads(files["state.json"])
+            qa_report = json.loads(files["qa_report.json"])
+            if "manifest.json" in files:
+                manifest = json.loads(files["manifest.json"])
+            else:
+                manifest = {}
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON in run archive.") from exc
+
+        if not isinstance(state, dict) or not isinstance(qa_report, dict) or not isinstance(manifest, dict):
+            raise HTTPException(
+                status_code=422,
+                detail="Run reports must contain JSON objects.",
+            )
+        quality_gate = qa_report.get("quality_gate") or {}
+        if not isinstance(quality_gate, dict):
+            raise HTTPException(status_code=422, detail="Invalid QA quality gate.")
+        qa_status = quality_gate.get("status", qa_report.get("status"))
+        if (
+            state.get("run_id") != run_id
+            or state.get("status") != "PENDING_APPROVAL"
+            or state.get("approval_status") != "WAITING_APPROVAL"
+            or state.get("quality_gate_status") != "ACCEPTED"
+            or not state.get("model_version")
+            or qa_report.get("run_id") != run_id
+            or qa_status != "PASS"
+            or (manifest and manifest.get("run_id") != run_id)
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Run state or QA report does not meet approval requirements.",
+            )
+
+        reports_root = Path(cfg.reports_dir)
+        runs_root = reports_root / "runs"
+        runs_root.mkdir(parents=True, exist_ok=True)
+        run_dir = runs_root / run_id
+        if run_dir.exists():
+            existing_state = _read_json(run_dir / "state.json")
+            if not isinstance(existing_state, dict):
+                existing_state = {}
+            if (
+                existing_state.get("run_id") == run_id
+                and existing_state.get("status") == "PENDING_APPROVAL"
+                and str(existing_state.get("model_version")) == str(state["model_version"])
+                and existing_state.get("dataset_sha256") == state.get("dataset_sha256")
+            ):
+                return {"synced": True, "already_present": True, "run_id": run_id}
+            raise HTTPException(status_code=409, detail="Run directory already exists.")
+
+        with tempfile.TemporaryDirectory(prefix=f".{run_id}.sync-", dir=runs_root) as staging_name:
+            staging = Path(staging_name)
+            for filename, content in files.items():
+                (staging / filename).write_bytes(content)
+            staging.replace(run_dir)
+
+        from orchestration.audit_log import AuditLog
+
+        AuditLog(run_id, reports_root).record(
+            "PipelineSync",
+            "run",
+            "sync_reports",
+            "SUCCESS",
+            metadata={"source": "github_actions"},
+        )
+        return {"synced": True, "already_present": False, "run_id": run_id}
+
     @application.post("/dashboard/runs/{run_id}/approval", tags=["Dashboard"])
     def decide_run_approval(
         run_id: str,
@@ -392,6 +525,17 @@ def create_app(
                 detail="Le rapport QA n'autorise pas cette approbation.",
             )
 
+        release_agent = None
+        if decision == "APPROVED":
+            release_agent = ReleaseAgent(cfg.reports_dir, settings=cfg)
+            try:
+                release_agent.require_deployment_configuration()
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Release Kubernetes non configurée : {exc}",
+                ) from exc
+
         record = HumanApprovalStore(
             cfg.reports_dir,
             signing_key=cfg.approval_signing_key,
@@ -401,30 +545,34 @@ def create_app(
             decision=decision,
             reason=payload.reason,
         )
-        promotion = None
+        deployment = None
         if decision == "APPROVED":
+            if release_agent is None:
+                raise RuntimeError("Release Agent non initialisé après approbation.")
             try:
-                promotion = ReleaseAgent(
-                    cfg.reports_dir,
-                    settings=cfg,
-                ).promote_approved_model(
+                deployment = release_agent.dispatch_approved_deployment(
                     run_id=run_id,
                     model_version=state.get("model_version"),
                 )
             except Exception as exc:
                 logger.exception(
-                    "Approbation enregistrée, mais promotion MLflow échouée pour %s.",
+                    "Approbation enregistrée, mais release Kubernetes échouée pour %s.",
                     run_id,
                 )
                 raise HTTPException(
                     status_code=503,
                     detail=(
-                        "Approbation enregistrée, mais la promotion MLflow a échoué : "
+                        "Approbation enregistrée, mais le déclenchement du déploiement "
+                        "Kubernetes a échoué : "
                         f"{exc}"
                     ),
                 ) from exc
         pipeline_state = PipelineState.from_dict(state)
         pipeline_state.approval_status = decision
+        pipeline_state.agent_statuses["HumanApproval"] = decision
+        pipeline_state.agent_statuses["ReleaseAgent"] = (
+            "DISPATCHED" if decision == "APPROVED" else "CANCELLED"
+        )
         pipeline_state.transition(decision)
         pipeline_state.save(cfg.reports_dir)
         AuditLog(run_id, cfg.reports_dir).record(
@@ -435,40 +583,57 @@ def create_app(
             reason=payload.reason,
             metadata={
                 "approver": payload.approver,
-                "promotion": promotion,
+                "deployment": deployment,
             },
         )
-        if decision == "APPROVED":
-            try:
-                loaded = model_loader.load()
-                if (
-                    loaded is None
-                    or loaded.source != "mlflow_registry"
-                    or loaded.version != str(state.get("model_version"))
-                ):
-                    raise RuntimeError(
-                        "Serving n'a pas rechargé la version MLflow promue."
-                    )
-                application.state.loaded_model = loaded
-                promotion["serving_reloaded"] = True
-            except Exception as exc:
-                logger.exception(
-                    "Version promue dans MLflow, mais rechargement Serving échoué pour %s.",
-                    run_id,
-                )
-                raise HTTPException(
-                    status_code=503,
-                    detail=(
-                        "Version promue dans MLflow et état approuvé enregistré, "
-                        "mais le rechargement Serving a échoué. Réessayez /model/reload : "
-                        f"{exc}"
-                    ),
-                ) from exc
         return {
             "approval": record,
-            "promotion": promotion,
+            "deployment": deployment,
             "state": pipeline_state.to_dict(),
         }
+
+    @application.post("/internal/pipeline-runs/{run_id}/release-status", tags=["Pipeline"])
+    def update_release_status(
+        run_id: str,
+        payload: ReleaseStatusRequest,
+        authorization: Optional[str] = Header(default=None),
+    ) -> dict:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,63}", run_id):
+            raise HTTPException(status_code=404, detail="Execution not found")
+        if not cfg.pipeline_report_sync_token:
+            raise HTTPException(status_code=503, detail="Release status callback is not configured.")
+        expected = f"Bearer {cfg.pipeline_report_sync_token}"
+        if not authorization or not hmac.compare_digest(authorization, expected):
+            raise HTTPException(status_code=403, detail="Invalid release status token")
+
+        release_status = payload.status.upper()
+        if release_status not in {"COMPLETED", "FAILED"}:
+            raise HTTPException(status_code=422, detail="Release status must be COMPLETED or FAILED.")
+        state_payload = _get_run_state(run_id)
+        if (
+            state_payload.get("status") != "APPROVED"
+            or state_payload.get("agent_statuses", {}).get("ReleaseAgent") != "DISPATCHED"
+        ):
+            raise HTTPException(status_code=409, detail="No dispatched release is awaiting completion.")
+
+        from orchestration.audit_log import AuditLog
+        from orchestration.pipeline_state import PipelineState
+
+        pipeline_state = PipelineState.from_dict(state_payload)
+        if release_status == "COMPLETED":
+            pipeline_state.agent_statuses["ReleaseAgent"] = "COMPLETED"
+            pipeline_state.transition("COMPLETED")
+        else:
+            pipeline_state.mark_failed("ReleaseAgent", payload.detail or "Kubernetes release failed.")
+        pipeline_state.save(cfg.reports_dir)
+        AuditLog(run_id, cfg.reports_dir).record(
+            "ReleaseAgent",
+            "release",
+            "deploy",
+            release_status,
+            reason=payload.detail,
+        )
+        return {"run_id": run_id, "status": pipeline_state.status, "release_status": release_status}
 
     @application.post("/model/reload", response_model=ModelInfoResponse, tags=["Model"])
     def reload_model() -> ModelInfoResponse:

@@ -64,8 +64,16 @@ jobs:
 
   deploy:
     needs: build
-    runs-on: ubuntu-latest
+    # Docker Desktop Kubernetes (kind) listens on 127.0.0.1 of the host PC, which
+    # GitHub-hosted runners cannot reach: run on the self-hosted runner of that PC.
+    # The "mlops-k8s" label picks the one PC that hosts the cluster, even when
+    # other self-hosted runners are registered on the repository.
+    runs-on: [self-hosted, Windows, mlops-k8s]
+    timeout-minutes: 30
     environment: production
+    defaults:
+      run:
+        shell: bash
     concurrency:
       group: mlops-serving-production
       cancel-in-progress: false
@@ -76,23 +84,42 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install kubectl
         uses: azure/setup-kubectl@v4
-      - name: Configure restricted Kubernetes credentials
-        env:
-          KUBE_CONFIG_BASE64: ${{ secrets.KUBE_CONFIG_BASE64 }}
+      - name: Verify Docker Desktop Kubernetes access
+        # Uses the runner user's own kubeconfig (context docker-desktop), so the
+        # API port can change between restarts without touching any secret.
         run: |
-          if [ -z "$KUBE_CONFIG_BASE64" ]; then
-            echo "::error::Configure KUBE_CONFIG_BASE64 in the protected production environment."
+          set -euo pipefail
+          current_context="$(kubectl config current-context)"
+          if [[ "$current_context" != "docker-desktop" ]]; then
+            echo "::error::Expected kubectl context docker-desktop, got: $current_context"
             exit 1
           fi
-          mkdir -p "$HOME/.kube"
-          printf '%s' "$KUBE_CONFIG_BASE64" | base64 --decode > "$HOME/.kube/config"
-          chmod 600 "$HOME/.kube/config"
+          if ! kubectl version --request-timeout=15s >/dev/null 2>&1; then
+            echo "::error::Kubernetes API unreachable. Is Docker Desktop running with Kubernetes enabled?"
+            exit 1
+          fi
+          kubectl get namespace mlops >/dev/null || {
+            echo "::error::Namespace 'mlops' is missing. Run k8s/setup-cluster.ps1 first (see k8s/README.md)."
+            exit 1
+          }
+          # Windows runner: a path that works for bash and for native Python.
+          rt="$(cygpath -m "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")"
+          echo "RT=$rt" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install MLflow client
-        run: python -m pip install "mlflow==3.18.0"
-      - name: Apply serving resources
+        # Isolated venv so the self-hosted machine's own Python is untouched.
+        run: |
+          python -m venv "$RT/release-venv"
+          if [[ -x "$RT/release-venv/bin/python" ]]; then
+            venv_bin="$RT/release-venv/bin"
+          else
+            venv_bin="$RT/release-venv/Scripts"
+          fi
+          "$venv_bin/python" -m pip install --quiet "mlflow==3.18.0"
+          echo "$venv_bin" >> "$GITHUB_PATH"
+      - name: Render serving manifest
         env:
           IMAGE: ${{ needs.build.outputs.image }}
           RUN_ID: ${{ inputs.run_id }}
@@ -112,71 +139,108 @@ jobs:
             -e "s|OWNER/REPOSITORY|$GITHUB_REPOSITORY|g" \
             -e "s|__APPROVED_MODEL_VERSION__|$MODEL_VERSION|g" \
             -e "s|__APPROVED_RUN_ID__|$RUN_ID|g" \
-            k8s/serving.yaml \
-            | kubectl apply --namespace mlops -f -
-      - name: Roll out approved model and promote registry alias
+            k8s/serving.yaml > "$RT/serving.yaml"
+          if grep -q "OWNER/REPOSITORY\|__APPROVED_" "$RT/serving.yaml"; then
+            echo "::error::Unrendered placeholders left in k8s/serving.yaml."
+            exit 1
+          fi
+          kubectl get deployment mlflow --namespace mlops >/dev/null 2>&1 || {
+            echo "::error::MLflow is not deployed in namespace 'mlops'. Run k8s/setup-cluster.ps1 first (see k8s/README.md)."
+            exit 1
+          }
+      - name: Promote approved model and roll out Serving
         id: rollout
         env:
           RUN_ID: ${{ inputs.run_id }}
           MODEL_VERSION: ${{ inputs.model_version }}
-          MLFLOW_TRACKING_URI: http://127.0.0.1:5000
+          MLFLOW_TRACKING_URI: http://127.0.0.1:15000
           RELEASE_AGENT_MLFLOW_USERNAME: ${{ secrets.RELEASE_AGENT_MLFLOW_USERNAME }}
           RELEASE_AGENT_MLFLOW_PASSWORD: ${{ secrets.RELEASE_AGENT_MLFLOW_PASSWORD }}
         run: |
           set -Eeuo pipefail
-          deployment_started=false
+          alias_promoted=false
+          deployment_applied=false
           port_forward_pid=""
+          state_file="$RT/previous-alias-version"
           rollback_on_failure() {
             status=$?
+            if [[ "$status" -ne 0 ]]; then
+              if [[ "$deployment_applied" == true ]]; then
+                echo "::error::Release failed; restoring the previous Serving revision."
+                kubectl rollout undo deployment/mlops-serving --namespace mlops || \
+                  echo "::error::No previous Serving revision to restore (first release?)."
+              fi
+              if [[ "$alias_promoted" == true ]]; then
+                echo "::error::Restoring the previous MLflow alias."
+                RESTORE_MODEL_VERSION="$(cat "$state_file" 2>/dev/null || true)" \
+                  python scripts/promote_mlflow_model.py --restore || \
+                  echo "::error::Alias restore failed; fix it manually in MLflow."
+              fi
+            fi
             if [[ -n "$port_forward_pid" ]]; then
               kill "$port_forward_pid" 2>/dev/null || true
               wait "$port_forward_pid" 2>/dev/null || true
-            fi
-            if [[ "$status" -ne 0 && "$deployment_started" == true ]]; then
-              echo "::error::Release failed; attempting to restore the previous Serving revision."
-              if ! kubectl rollout undo deployment/mlops-serving --namespace mlops; then
-                echo "::error::Automatic rollback failed; inspect the deployment and restore it manually."
-              fi
             fi
             exit "$status"
           }
           trap rollback_on_failure EXIT
 
-          deployment_started=true
-          kubectl rollout status deployment/mlops-serving --namespace mlops --timeout=180s
+          # Single source of truth: when the production environment does not
+          # provide the ReleaseAgent credentials, read the ones the cluster was
+          # set up with (k8s/setup-cluster.ps1 stores them from .env).
+          if [[ -z "${RELEASE_AGENT_MLFLOW_USERNAME:-}" || -z "${RELEASE_AGENT_MLFLOW_PASSWORD:-}" ]]; then
+            echo "::notice::ReleaseAgent credentials not set in GitHub; reading them from the cluster secret mlops-serving-secrets."
+            read_secret() {
+              kubectl get secret mlops-serving-secrets --namespace mlops \
+                -o "jsonpath={.data.$1}" | base64 --decode
+            }
+            RELEASE_AGENT_MLFLOW_USERNAME="$(read_secret RELEASE_AGENT_MLFLOW_USERNAME)"
+            RELEASE_AGENT_MLFLOW_PASSWORD="$(read_secret RELEASE_AGENT_MLFLOW_PASSWORD)"
+            if [[ -z "$RELEASE_AGENT_MLFLOW_USERNAME" || -z "$RELEASE_AGENT_MLFLOW_PASSWORD" ]]; then
+              echo "::error::ReleaseAgent credentials found neither in GitHub secrets nor in the cluster. Run k8s/setup-cluster.ps1."
+              exit 1
+            fi
+            echo "::add-mask::$RELEASE_AGENT_MLFLOW_PASSWORD"
+            export RELEASE_AGENT_MLFLOW_USERNAME RELEASE_AGENT_MLFLOW_PASSWORD
+          fi
 
-          kubectl port-forward service/mlflow 5000:5000 --namespace mlops \
-            > "$RUNNER_TEMP/mlflow-port-forward.log" 2>&1 &
+          kubectl port-forward service/mlflow 15000:5000 --namespace mlops \
+            > "$RT/mlflow-port-forward.log" 2>&1 &
           port_forward_pid=$!
           mlflow_ready=false
           for attempt in {1..30}; do
             if ! kill -0 "$port_forward_pid" 2>/dev/null; then
-              cat "$RUNNER_TEMP/mlflow-port-forward.log"
+              cat "$RT/mlflow-port-forward.log"
               echo "::error::MLflow port-forward exited before becoming ready."
               exit 1
             fi
-            if curl --silent --fail http://127.0.0.1:5000/health >/dev/null; then
+            if curl --silent --fail http://127.0.0.1:15000/health >/dev/null; then
               mlflow_ready=true
               break
             fi
             sleep 2
           done
           if [[ "$mlflow_ready" != true ]]; then
-            cat "$RUNNER_TEMP/mlflow-port-forward.log"
+            cat "$RT/mlflow-port-forward.log"
             echo "::error::MLflow did not become reachable through the cluster port-forward."
             exit 1
           fi
 
+          # Serving loads models:/<name>@champion at startup, so the alias must
+          # point to the approved version before the new pods start.
           APPROVED_PIPELINE_RUN_ID="$RUN_ID" \
             APPROVED_MODEL_VERSION="$MODEL_VERSION" \
+            PROMOTION_STATE_FILE="$state_file" \
             python scripts/promote_mlflow_model.py
+          alias_promoted=true
 
-          deployment_started=false
-          kill "$port_forward_pid"
-          wait "$port_forward_pid" 2>/dev/null || true
-          port_forward_pid=""
-          trap - EXIT
-          echo "Approved run $RUN_ID deployed and MLflow alias promoted to version $MODEL_VERSION."
+          kubectl apply --namespace mlops -f "$RT/serving.yaml"
+          deployment_applied=true
+          kubectl rollout status deployment/mlops-serving --namespace mlops --timeout=300s
+
+          alias_promoted=false
+          deployment_applied=false
+          echo "Approved run $RUN_ID deployed; MLflow alias promoted to version $MODEL_VERSION."
       - name: Report ReleaseAgent completion to Serving
         if: always()
         env:
@@ -185,6 +249,10 @@ jobs:
           PIPELINE_REPORT_SYNC_TOKEN: ${{ secrets.PIPELINE_REPORT_SYNC_TOKEN }}
         run: |
           set -Eeuo pipefail
+          if [[ -z "${RT:-}" ]]; then
+            echo "::warning::The job stopped before reaching the cluster; skipping the IHM callback."
+            exit 0
+          fi
           if [[ -z "$PIPELINE_REPORT_SYNC_TOKEN" ]]; then
             echo "::warning::PIPELINE_REPORT_SYNC_TOKEN is missing; the release result cannot be reflected in the IHM."
             exit 0
@@ -193,8 +261,8 @@ jobs:
           if [[ "$RELEASE_OUTCOME" != "success" ]]; then
             release_status=FAILED
           fi
-          kubectl port-forward service/mlops-serving 8000:8000 --namespace mlops \
-            > "$RUNNER_TEMP/serving-port-forward.log" 2>&1 &
+          kubectl port-forward service/mlops-serving 18000:8000 --namespace mlops \
+            > "$RT/serving-port-forward.log" 2>&1 &
           port_forward_pid=$!
           cleanup() {
             kill "$port_forward_pid" 2>/dev/null || true
@@ -204,10 +272,10 @@ jobs:
           ready=false
           for attempt in {1..30}; do
             if ! kill -0 "$port_forward_pid" 2>/dev/null; then
-              cat "$RUNNER_TEMP/serving-port-forward.log"
+              cat "$RT/serving-port-forward.log"
               break
             fi
-            if curl --silent --fail http://127.0.0.1:8000/health >/dev/null; then
+            if curl --silent --fail http://127.0.0.1:18000/health >/dev/null; then
               ready=true
               break
             fi
@@ -218,7 +286,7 @@ jobs:
             exit 0
           fi
           RELEASE_STATUS="$release_status" RUN_ID="$RUN_ID" \
-            python - "$RUNNER_TEMP/release-status.json" <<'PY'
+            python - "$RT/release-status.json" <<'PY'
           import json
           import os
           import sys
@@ -230,8 +298,8 @@ jobs:
           }), encoding="utf-8")
           PY
           curl --silent --show-error --fail \
-            -X POST "http://127.0.0.1:8000/internal/pipeline-runs/$RUN_ID/release-status" \
+            -X POST "http://127.0.0.1:18000/internal/pipeline-runs/$RUN_ID/release-status" \
             -H "Authorization: Bearer $PIPELINE_REPORT_SYNC_TOKEN" \
             -H "Content-Type: application/json" \
-            --data-binary "@$RUNNER_TEMP/release-status.json" || \
+            --data-binary "@$RT/release-status.json" || \
             echo "::warning::Serving did not accept the release status callback; the IHM will retain DISPATCHED status."

@@ -70,7 +70,7 @@ Preuves Docker réelles: `docker compose up -d --build` a terminé, les conteneu
 ## 7. Limitations
 
 - Des manifests Kubernetes, un rôle RBAC de déploiement restreint et un workflow GitHub Actions avec environnement protégé sont fournis. Le déploiement réel reste à configurer avec un cluster, les endpoints MLflow/SeaweedFS, les secrets et des réviseurs GitHub.
-- SeaweedFS reste une alternative S3-compatible à MinIO.
+- SeaweedFS reste le stockage S3-compatible retenu à la place de MinIO, avec validation de l'enseignant.
 - Le journal d'audit JSON Lines reste append-only logiciel, sans signature cryptographique ni protection système contre une modification administrative; la signature HMAC porte sur les décisions d'approbation.
 - Une dérive Evidently ne peut pas être attestée sans données historiques comparables.
 
@@ -109,8 +109,10 @@ Le 8 décembre 2026, le pipeline complet a été exécuté avec succès après s
 - Run: `run_20261208_145922_fa021b5b`; SHA-256 dataset: `88e2d0ed93d16101853673d436f941f91678f7b2d38c9ebf6a9cd09b925c2970`.
 - Ingestion SeaweedFS, contrôle Great Expectations, entraînement, robustesse et Quality Gate: succès (`PASS`).
 - Métriques: accuracy `0.9561`, précision maligne `0.9512`, rappel malin `0.9286`, F1 malin `0.9398`.
-- Modèle candidat MLflow: version `7`; état du run `PENDING_APPROVAL`. Le champion servi reste la version `4` tant qu'un humain n'approuve pas la promotion.
+- Modèle candidat MLflow: version `7`; `state.json` et `approvals.jsonl` indiquent une approbation enregistrée le 8 décembre 2026 à 15:36 UTC. Cette preuve locale ne confirme ni le déploiement Kubernetes ni la promotion effective de l’alias.
 - SeaweedFS, MLflow et Serving ont le statut `healthy`; Frontend répond HTTP 200. Serving retourne HTTP 200 sur `/health` et charge le champion depuis le Registry MLflow.
 - La clé HMAC a été générée dans le `.env` local non versionné. Aucun secret n'est inclus dans le dépôt.
 
 Le déploiement Kubernetes réel reste en attente d'un kubeconfig/contexte de cluster, du PVC RWX, des endpoints et des secrets de production. Fairness et drift restent non mesurés faute, respectivement, de groupe fiable et de données historiques.
+
+Au contrôle du 11 décembre 2026, aucun résultat de workflow GitHub Actions ni état de rollout Kubernetes n’est fourni dans le dépôt. La release de production reste donc non vérifiée.

@@ -1,0 +1,2 @@
+{"event_id": "8f70d3dd-6d9b-44e4-b372-677d6dc4b222", "run_id": "run_20261211_205005_5d236002", "timestamp": "2026-12-11T20:50:05.803493+00:00", "agent": "Orchestrator", "event_type": "pipeline", "action": "start", "status": "STARTED", "reason": "", "metadata": {}}
+{"event_id": "fbf67637-215d-4070-8171-ad4051dd6610", "run_id": "run_20261211_205005_5d236002", "timestamp": "2026-12-12T14:46:08.305515+00:00", "agent": "Orchestrator", "event_type": "pipeline", "action": "error", "status": "FAILED", "reason": "Connexion SeaweedFS impossible.", "metadata": {}}

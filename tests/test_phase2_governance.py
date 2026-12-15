@@ -51,9 +51,29 @@ def test_append_only_audit_log(tmp_path):
 
 def test_human_approval_blocks_release_and_allows_approval(tmp_path):
     approvals = HumanApprovalStore(tmp_path, APPROVAL_SIGNING_KEY)
+    state = PipelineState(
+        run_id="run-release",
+        status="PENDING_APPROVAL",
+        model_version="3",
+        quality_gate_status="ACCEPTED",
+        approval_status="WAITING_APPROVAL",
+    )
+    state.save(tmp_path)
+    qa_path = tmp_path / "runs" / "run-release" / "qa_report.json"
+    qa_path.write_text(
+        json.dumps({"run_id": "run-release", "quality_gate": {"status": "PASS"}}),
+        encoding="utf-8",
+    )
     release = ReleaseAgent(
         tmp_path,
-        settings=Settings(approval_signing_key=APPROVAL_SIGNING_KEY),
+        settings=Settings(
+            approval_signing_key=APPROVAL_SIGNING_KEY,
+            github_release_token="test-token",
+            github_release_repository="owner/repo",
+        ),
+    )
+    release.dispatch_approved_deployment = MagicMock(
+        return_value={"dispatched": True, "status": "QUEUED"}
     )
 
     blocked = release.deploy("run-release", "ACCEPTED", "3")
@@ -61,8 +81,10 @@ def test_human_approval_blocks_release_and_allows_approval(tmp_path):
 
     approvals.decide("run-release", "reviewer@example.com", "APPROVED", "validated")
     deployed = release.deploy("run-release", "ACCEPTED", "3")
-    assert deployed["deployed"] is True
-    assert deployed["health"] == "healthy"
+    assert deployed["deployed"] is False
+    assert deployed["dispatched"] is True
+    assert deployed["status"] == "QUEUED"
+    release.dispatch_approved_deployment.assert_called_once_with("run-release", "3")
 
     rejected = release.deploy("run-rejected", "ACCEPTED", "4")
     assert rejected["deployed"] is False
@@ -136,6 +158,96 @@ def test_release_agent_promotes_only_approved_model_for_matching_run(
         alias="champion",
         version="3",
     )
+
+
+def test_release_agent_dispatches_only_the_approved_candidate(
+    tmp_path,
+    monkeypatch,
+):
+    import agents.release_agent.release_agent as release_module
+    import mlflow
+
+    run_id = "run_20261208_120000_deadbeef"
+    state = PipelineState(
+        run_id=run_id,
+        status="PENDING_APPROVAL",
+        model_version="9",
+        quality_gate_status="ACCEPTED",
+        approval_status="WAITING_APPROVAL",
+    )
+    state.save(tmp_path)
+    qa_path = tmp_path / "runs" / run_id / "qa_report.json"
+    qa_path.write_text(
+        json.dumps({"run_id": run_id, "quality_gate": {"status": "PASS"}}),
+        encoding="utf-8",
+    )
+    HumanApprovalStore(tmp_path, APPROVAL_SIGNING_KEY).decide(
+        run_id, "reviewer", "APPROVED", "QA validée"
+    )
+
+    fake_client = MagicMock()
+    fake_client.get_model_version.return_value = SimpleNamespace(
+        run_id="mlflow-run-9"
+    )
+    fake_client.get_run.return_value = SimpleNamespace(
+        data=SimpleNamespace(tags={"pipeline_run_id": run_id})
+    )
+    monkeypatch.setattr(mlflow, "MlflowClient", lambda **kwargs: fake_client)
+    response = MagicMock()
+    response.status = 204
+    response.__enter__.return_value = response
+    requests = []
+
+    def fake_urlopen(request, timeout):
+        requests.append((request, timeout))
+        return response
+
+    monkeypatch.setattr(release_module, "urlopen", fake_urlopen)
+
+    release = ReleaseAgent(
+        tmp_path,
+        settings=Settings(
+            mlflow_tracking_uri="http://mlflow.test",
+            mlflow_model_name="BreastCancerRandomForest",
+            approval_signing_key=APPROVAL_SIGNING_KEY,
+            github_release_token="test-github-token",
+            github_release_repository="owner/repo",
+            github_release_ref="main",
+            github_release_workflow="release.yml",
+        ),
+    )
+
+    result = release.dispatch_approved_deployment(run_id, "9")
+
+    assert result == {
+        "dispatched": True,
+        "workflow": "release.yml",
+        "ref": "main",
+        "run_id": run_id,
+        "model_version": "9",
+        "status": "QUEUED",
+    }
+    request, timeout = requests[0]
+    assert request.full_url == (
+        "https://api.github.com/repos/owner/repo/actions/workflows/"
+        "release.yml/dispatches"
+    )
+    assert json.loads(request.data) == {
+        "ref": "main",
+        "inputs": {"run_id": run_id, "model_version": "9"},
+    }
+    assert timeout == 15
+    fake_client.set_registered_model_alias.assert_not_called()
+
+
+def test_release_agent_requires_real_github_configuration(tmp_path):
+    release = ReleaseAgent(
+        tmp_path,
+        settings=Settings(approval_signing_key=APPROVAL_SIGNING_KEY),
+    )
+
+    with pytest.raises(RuntimeError, match="GITHUB_RELEASE_TOKEN"):
+        release.require_deployment_configuration()
 
 
 def test_release_agent_refuses_model_from_another_pipeline_run(

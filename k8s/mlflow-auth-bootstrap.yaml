@@ -1,0 +1,27 @@
+# One-shot job creating the MLflow users/permissions (scripts/bootstrap_mlflow_auth.py).
+# Re-run it with: kubectl delete job mlflow-auth-bootstrap -n mlops; kubectl apply -f k8s/mlflow-auth-bootstrap.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mlflow-auth-bootstrap
+  namespace: mlops
+spec:
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: ghcr-pull
+      containers:
+        - name: bootstrap
+          image: ghcr.io/OWNER/REPOSITORY/mlflow:latest
+          imagePullPolicy: IfNotPresent   # reuse the image already pulled for MLflow
+          command: ["python", "/usr/local/bin/bootstrap_mlflow_auth.py"]
+          env:
+            - name: MLFLOW_TRACKING_URI
+              value: http://mlflow:5000
+          envFrom:
+            - secretRef:
+                name: mlflow-bootstrap-credentials

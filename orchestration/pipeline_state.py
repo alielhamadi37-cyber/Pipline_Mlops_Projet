@@ -14,6 +14,7 @@ class PipelineState:
     storage_key: Optional[str] = None
     current_agent: Optional[str] = None
     completed_agents: List[str] = field(default_factory=list)
+    agent_statuses: Dict[str, str] = field(default_factory=dict)
     failed_agent: Optional[str] = None
     model_version: Optional[str] = None
     metrics: Dict[str, float] = field(default_factory=dict)
@@ -46,10 +47,20 @@ class PipelineState:
         self.current_agent = None
         self.updated_at = datetime.now(timezone.utc).isoformat()
 
+    def set_agent_status(self, agent: str, status: str) -> None:
+        self.agent_statuses[agent] = status
+        self.current_agent = agent if status == "IN_PROGRESS" else None
+        self.updated_at = datetime.now(timezone.utc).isoformat()
+
     def mark_failed(self, agent: str, error: str) -> None:
         self.failed_agent = agent
         self.errors.append(error)
-        self.transition("FAILED", agent)
+        self.agent_statuses[agent] = "FAILED"
+        if self.status not in {"FAILED", "BLOCKED", "COMPLETED", "PENDING_APPROVAL"}:
+            self.transition("FAILED", agent)
+        else:
+            self.current_agent = agent
+            self.updated_at = datetime.now(timezone.utc).isoformat()
 
     def to_dict(self) -> Dict:
         return asdict(self)

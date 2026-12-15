@@ -1,0 +1,145 @@
+name: Run MLOps training pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      dataset_key:
+        description: S3 object key of the labelled CSV in SeaweedFS
+        required: true
+        type: string
+        default: breast_cancer.csv
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: mlops-pipeline
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest==8.4.2
+          python -c "from pathlib import Path; import os; lines=Path('requirements.txt').read_text(encoding='utf-16').splitlines(); filtered=[line for line in lines if not line.lower().startswith('pywin32==')]; Path(os.environ['RUNNER_TEMP'], 'requirements-ci.txt').write_text('\n'.join(filtered), encoding='utf-8')"
+          pip install -r "$RUNNER_TEMP/requirements-ci.txt"
+          pip install -r requirements-qa.txt
+      - name: Check pipeline configuration
+        env:
+          MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+          S3_ENDPOINT_URL: ${{ vars.S3_ENDPOINT_URL }}
+          SERVING_PIPELINE_SYNC_URL: ${{ vars.SERVING_PIPELINE_SYNC_URL }}
+          DATA_AGENT_AWS_ACCESS_KEY_ID: ${{ secrets.DATA_AGENT_AWS_ACCESS_KEY_ID }}
+          DATA_AGENT_AWS_SECRET_ACCESS_KEY: ${{ secrets.DATA_AGENT_AWS_SECRET_ACCESS_KEY }}
+          TRAINING_AGENT_MLFLOW_USERNAME: ${{ secrets.TRAINING_AGENT_MLFLOW_USERNAME }}
+          TRAINING_AGENT_MLFLOW_PASSWORD: ${{ secrets.TRAINING_AGENT_MLFLOW_PASSWORD }}
+          VALIDATION_AGENT_MLFLOW_USERNAME: ${{ secrets.VALIDATION_AGENT_MLFLOW_USERNAME }}
+          VALIDATION_AGENT_MLFLOW_PASSWORD: ${{ secrets.VALIDATION_AGENT_MLFLOW_PASSWORD }}
+          APPROVAL_API_TOKEN: ${{ secrets.APPROVAL_API_TOKEN }}
+          APPROVAL_SIGNING_KEY: ${{ secrets.APPROVAL_SIGNING_KEY }}
+          PIPELINE_REPORT_SYNC_TOKEN: ${{ secrets.PIPELINE_REPORT_SYNC_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os
+          names = "MLFLOW_TRACKING_URI S3_ENDPOINT_URL SERVING_PIPELINE_SYNC_URL DATA_AGENT_AWS_ACCESS_KEY_ID DATA_AGENT_AWS_SECRET_ACCESS_KEY TRAINING_AGENT_MLFLOW_USERNAME TRAINING_AGENT_MLFLOW_PASSWORD VALIDATION_AGENT_MLFLOW_USERNAME VALIDATION_AGENT_MLFLOW_PASSWORD APPROVAL_API_TOKEN APPROVAL_SIGNING_KEY PIPELINE_REPORT_SYNC_TOKEN".split()
+          missing = [name for name in names if not os.getenv(name)]
+          if missing:
+              raise SystemExit("Missing Actions values: " + ", ".join(missing))
+          for name in ("APPROVAL_SIGNING_KEY", "PIPELINE_REPORT_SYNC_TOKEN"):
+              if len(os.environ[name].encode()) < 32:
+                  raise SystemExit(name + " must be at least 32 bytes")
+          PY
+      - name: Validate dataset object key
+        env:
+          DATASET_KEY: ${{ inputs.dataset_key }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          key = os.environ["DATASET_KEY"]
+          valid = re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,254}\.csv", key, re.IGNORECASE)
+          if not valid or any(part in {"", ".", ".."} for part in key.split("/")):
+              raise SystemExit("dataset_key must be a safe relative S3 key ending in .csv")
+          PY
+      - name: Run tests before training
+        run: python -m pytest -q
+      - name: Remember existing run IDs
+        run: python -c "from pathlib import Path; import json, os; states=Path('reports/runs').glob('*/state.json'); ids=[p.parent.name for p in states]; Path(os.environ['RUNNER_TEMP'], 'existing-run-ids.json').write_text(json.dumps(ids), encoding='utf-8')"
+      - name: Run MLOps pipeline
+        env:
+          MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+          S3_ENDPOINT_URL: ${{ vars.S3_ENDPOINT_URL }}
+          RAW_DATASET_NAME: ${{ inputs.dataset_key }}
+          SERVING_PIPELINE_SYNC_URL: ${{ vars.SERVING_PIPELINE_SYNC_URL }}
+          DATA_AGENT_AWS_ACCESS_KEY_ID: ${{ secrets.DATA_AGENT_AWS_ACCESS_KEY_ID }}
+          DATA_AGENT_AWS_SECRET_ACCESS_KEY: ${{ secrets.DATA_AGENT_AWS_SECRET_ACCESS_KEY }}
+          TRAINING_AGENT_MLFLOW_USERNAME: ${{ secrets.TRAINING_AGENT_MLFLOW_USERNAME }}
+          TRAINING_AGENT_MLFLOW_PASSWORD: ${{ secrets.TRAINING_AGENT_MLFLOW_PASSWORD }}
+          VALIDATION_AGENT_MLFLOW_USERNAME: ${{ secrets.VALIDATION_AGENT_MLFLOW_USERNAME }}
+          VALIDATION_AGENT_MLFLOW_PASSWORD: ${{ secrets.VALIDATION_AGENT_MLFLOW_PASSWORD }}
+          APPROVAL_API_TOKEN: ${{ secrets.APPROVAL_API_TOKEN }}
+          APPROVAL_SIGNING_KEY: ${{ secrets.APPROVAL_SIGNING_KEY }}
+          PIPELINE_REPORT_SYNC_TOKEN: ${{ secrets.PIPELINE_REPORT_SYNC_TOKEN }}
+          HUMAN_APPROVAL_REQUIRED: "true"
+        run: python pipeline.py
+      - name: Sync candidate reports with the approval dashboard
+        env:
+          SERVING_PIPELINE_SYNC_URL: ${{ vars.SERVING_PIPELINE_SYNC_URL }}
+          PIPELINE_REPORT_SYNC_TOKEN: ${{ secrets.PIPELINE_REPORT_SYNC_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from urllib.parse import quote, urlparse
+          from urllib.request import Request, urlopen
+          import zipfile
+
+          run_dir = Path("reports/runs")
+          before_ids = set(json.loads((Path(os.environ["RUNNER_TEMP"]) / "existing-run-ids.json").read_text(encoding="utf-8")))
+          candidates = []
+          for state_file in run_dir.glob("*/state.json"):
+              state = json.loads(state_file.read_text(encoding="utf-8"))
+              if state_file.parent.name not in before_ids and state.get("status") == "PENDING_APPROVAL":
+                  candidates.append((state_file.parent, state))
+          if len(candidates) != 1:
+              raise SystemExit(f"Expected exactly one new pending run, found {len(candidates)}")
+          candidate_dir, state = candidates[0]
+          run_id = state["run_id"]
+          report_names = ("state.json", "qa_report.json", "validation_report.json", "quality_report.json", "manifest.json", "audit.jsonl")
+          required = ("state.json", "qa_report.json")
+          if any(not (candidate_dir / name).is_file() for name in required):
+              raise SystemExit("Candidate is missing the state or QA report")
+          base_url = os.environ["SERVING_PIPELINE_SYNC_URL"].rstrip("/")
+          token = os.environ["PIPELINE_REPORT_SYNC_TOKEN"]
+          if urlparse(base_url).scheme != "https":
+              raise SystemExit("SERVING_PIPELINE_SYNC_URL must use HTTPS")
+          archive_path = Path(os.environ["RUNNER_TEMP"]) / "pipeline-run.zip"
+          with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+              for name in report_names:
+                  path = candidate_dir / name
+                  if path.is_file():
+                      archive.write(path, arcname=name)
+          request = Request(
+              f"{base_url}/internal/pipeline-runs/{quote(run_id, safe='')}/sync",
+              data=archive_path.read_bytes(),
+              headers={"Authorization": f"Bearer {token}", "Content-Type": "application/zip"},
+              method="POST",
+          )
+          with urlopen(request, timeout=30) as response:
+              print(response.read().decode("utf-8"))
+          PY
+      - name: Save pipeline reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mlops-pipeline-reports-${{ github.run_id }}
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 14

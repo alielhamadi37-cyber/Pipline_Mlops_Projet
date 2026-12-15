@@ -2,6 +2,7 @@ FROM node:16-alpine AS build
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
+ENV GENERATE_SOURCEMAP=false
 COPY . .
 RUN npm run build
 

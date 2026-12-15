@@ -6,15 +6,27 @@ metadata:
 data:
   SERVING_HOST: "0.0.0.0"
   SERVING_PORT: "8000"
-  MLFLOW_TRACKING_URI: "http://mlflow.mlops.svc.cluster.local:5000"
+
+  # Short name: MLflow only accepts Host headers listed in --allowed-hosts.
+  MLFLOW_TRACKING_URI: "http://mlflow:5000"
   MLFLOW_MODEL_NAME: "BreastCancerRandomForest"
   MLFLOW_MODEL_ALIAS: "champion"
-  S3_ENDPOINT_URL: "http://seaweedfs-s3.mlops.svc.cluster.local:8333"
+
+  GITHUB_RELEASE_REPOSITORY: "OWNER/REPOSITORY"
+  # Branch whose release.yml the IHM dispatches; use main once feature/phase2 is merged.
+  GITHUB_RELEASE_REF: "main"
+  GITHUB_RELEASE_WORKFLOW: "release.yml"
+
+  S3_ENDPOINT_URL: "http://seaweedfs-s3:8333"
+  MLFLOW_S3_ENDPOINT_URL: "http://seaweedfs-s3:8333"
   AWS_DEFAULT_REGION: "us-east-1"
+
   REPORTS_DIR: "/app/reports"
   HUMAN_APPROVAL_REQUIRED: "true"
   ALLOW_LOCAL_MODEL_FALLBACK: "false"
+
   CORS_ALLOWED_ORIGINS: "https://dashboard.example.edu"
+
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -23,10 +35,11 @@ metadata:
   namespace: mlops
 spec:
   accessModes:
-    - ReadWriteMany
+    - ReadWriteOnce
   resources:
     requests:
       storage: 1Gi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -36,43 +49,64 @@ metadata:
   labels:
     app.kubernetes.io/name: mlops-serving
 spec:
-  replicas: 2
+  replicas: 1
   revisionHistoryLimit: 3
   strategy:
     type: RollingUpdate
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 0
+
   selector:
     matchLabels:
       app.kubernetes.io/name: mlops-serving
+
   template:
     metadata:
       labels:
         app.kubernetes.io/name: mlops-serving
+      annotations:
+        mlops/run-id: "__APPROVED_RUN_ID__"
+        mlops/model-version: "__APPROVED_MODEL_VERSION__"
+
     spec:
       automountServiceAccountToken: false
+
+      # À conserver si l'image GHCR est privée.
+      imagePullSecrets:
+        - name: ghcr-pull   # created by k8s/setup-cluster.ps1 only if -GhcrToken is given
+
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         fsGroup: 10001
+
       containers:
         - name: serving
           image: ghcr.io/OWNER/REPOSITORY/serving:latest
           imagePullPolicy: Always
+
           ports:
             - name: http
               containerPort: 8000
+              protocol: TCP
+
           envFrom:
             - configMapRef:
                 name: mlops-serving-config
             - secretRef:
                 name: mlops-serving-secrets
+
+          env:
+            - name: MLFLOW_MODEL_VERSION
+              value: "__APPROVED_MODEL_VERSION__"
+
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
               drop:
                 - ALL
+
           resources:
             requests:
               cpu: 250m
@@ -80,12 +114,14 @@ spec:
             limits:
               cpu: "1"
               memory: 1Gi
+
           startupProbe:
             httpGet:
               path: /health
               port: http
             periodSeconds: 5
             failureThreshold: 24
+
           livenessProbe:
             httpGet:
               path: /health
@@ -93,6 +129,7 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 3
+
           readinessProbe:
             exec:
               command:
@@ -100,18 +137,23 @@ spec:
                 - -c
                 - >-
                   import json, urllib.request;
-                  response = urllib.request.urlopen('http://127.0.0.1:8000/model/info', timeout=3);
-                  raise SystemExit(0 if json.load(response).get('model_loaded') else 1)
+                  response = urllib.request.urlopen(
+                  'http://127.0.0.1:8000/model/info', timeout=3);
+                  raise SystemExit(
+                  0 if json.load(response).get('model_loaded') else 1)
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 3
+
           volumeMounts:
             - name: reports
               mountPath: /app/reports
+
       volumes:
         - name: reports
           persistentVolumeClaim:
             claimName: mlops-serving-reports
+
 ---
 apiVersion: v1
 kind: Service
@@ -126,3 +168,4 @@ spec:
     - name: http
       port: 8000
       targetPort: http
+      protocol: TCP

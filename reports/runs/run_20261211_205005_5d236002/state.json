@@ -1,0 +1,19 @@
+{
+  "run_id": "run_20261211_205005_5d236002",
+  "status": "FAILED",
+  "dataset_id": null,
+  "dataset_sha256": null,
+  "storage_key": null,
+  "current_agent": "Orchestrator",
+  "completed_agents": [],
+  "failed_agent": "Orchestrator",
+  "model_version": null,
+  "metrics": {},
+  "quality_gate_status": "PENDING",
+  "approval_status": "NOT_REQUESTED",
+  "created_at": "2026-12-11T20:50:05.741390+00:00",
+  "updated_at": "2026-12-12T14:46:07.174706+00:00",
+  "errors": [
+    "Connexion SeaweedFS impossible."
+  ]
+}

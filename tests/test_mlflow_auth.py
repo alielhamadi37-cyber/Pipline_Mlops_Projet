@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 from mlflow.exceptions import MlflowException
 from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST
 
-from scripts.bootstrap_mlflow_auth import _ensure_role, _ensure_user
+from scripts.bootstrap_mlflow_auth import ROLE_PERMISSIONS, _ensure_role, _ensure_user
 
 
 def test_bootstrap_creates_missing_user_and_rotates_existing_password():
@@ -65,3 +65,11 @@ def test_bootstrap_role_grants_are_idempotent():
         resource_pattern="*",
         permission="EDIT",
     )
+
+
+def test_serving_can_validate_model_run_without_release_permissions():
+    permissions = set(ROLE_PERMISSIONS["serving"])
+
+    assert ("experiment", "*", "READ") in permissions
+    assert ("registered_model", "*", "READ") in permissions
+    assert ("registered_model", "*", "EDIT") not in permissions

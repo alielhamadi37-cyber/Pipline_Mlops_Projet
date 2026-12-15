@@ -42,7 +42,7 @@ Le service Serving monte `reports/` depuis l'hôte pour exposer les états persi
 
 ### 3. Exécuter le pipeline d'entraînement
 ```bash
-python pipeline.py
+docker compose --profile pipeline run --build --rm pipeline
 ```
 
 ### 4. Lancer l'API en local (hors Docker)
@@ -66,8 +66,9 @@ Endpoints disponibles :
 - Les états complets des runs sont persistés dans `reports/runs/<run_id>/state.json`.
 - Les événements sont conservés en JSON Lines dans `reports/runs/<run_id>/audit.jsonl`.
 - Les décisions humaines sont enregistrées dans `reports/approvals.jsonl`.
-- Après approbation, le ReleaseAgent vérifie le run, le Quality Gate, le rapport QA et le lien MLflow `pipeline_run_id`, puis promeut cette version sur l'alias configuré. Aucune version n'est promue avant approbation.
-- La promotion MLflow et le déploiement Kubernetes sont deux opérations distinctes. Les manifests et le workflow Kubernetes sont fournis, mais un cluster configuré est requis pour un déploiement réel.
+- Après approbation, le ReleaseAgent vérifie le run, le Quality Gate, le rapport QA et le lien MLflow `pipeline_run_id`, puis déclenche `release.yml` avec le `run_id` et la version approuvée.
+- Le workflow déploie Serving en pinant cette version MLflow, attend le rollout Kubernetes, puis ouvre un port-forward temporaire vers MLflow pour promouvoir l'alias avec les identifiants Release. En cas d'échec du rollout ou de la promotion, il tente un rollback Kubernetes; le script de promotion restaure l'ancien alias si sa mise à jour échoue.
+- Le Serving ne reçoit ni credentials Kubernetes ni identifiants MLflow Release. Son jeton GitHub sert uniquement à déclencher le workflow.
 - Le rapport QA consolidé est écrit dans `reports/qa_report.json`.
 - Le QA de robustesse compare les prédictions/probabilités/métriques avant et après perturbations contrôlées.
 - Les seuils sont configurables avec `ROBUSTNESS_PREDICTION_AGREEMENT_MIN`, `ROBUSTNESS_PROBABILITY_MAE_MAX`, `ROBUSTNESS_METRIC_DEGRADATION_MAX` et `ROBUSTNESS_EXTREME_PREDICTION_AGREEMENT_MIN`.
@@ -80,20 +81,47 @@ Endpoints disponibles :
 - Fairlearn est optionnel (`requirements-qa.txt`); le dataset Breast Cancer ne contient actuellement aucune variable sensible métier fiable, donc les rapports restent `NOT_EVALUATED` sans groupes externes fiables.
 - Le contrôle de drift Evidently est intégré, mais reste `NOT_TESTED` tant qu'un CSV historique de référence n'est pas fourni.
 - Le journal JSON Lines garantit l'ajout et le fsync de chaque événement; il ne constitue pas une garantie cryptographique d'immutabilité ni un contrôle d'accès physique.
-- SeaweedFS est utilisé comme stockage objet compatible S3, et non comme MinIO. Son acceptation doit être confirmée avec l'enseignant si ce choix impose une contrainte spécifique.
+- SeaweedFS est le stockage objet compatible S3 retenu à la place de MinIO, avec validation de l'enseignant.
 - Le serveur MLflow utilise son application Basic Auth avec permissions par workspace/ressource; `mlflow-auth-bootstrap` crée les comptes de service et leurs rôles au démarrage. Il faut configurer un mot de passe admin et un mot de passe distinct pour chaque compte dans `.env`. `MLFLOW_FLASK_SERVER_SECRET_KEY` doit aussi contenir une clé aléatoire persistante pour la protection CSRF.
 - Training peut enregistrer des versions, Validation et Serving ont des droits de lecture, et Release peut promouvoir. Un contrôle serveur supplémentaire refuse les mutations d'alias hors du compte Release, y compris pour un utilisateur MLflow autrement autorisé à modifier des modèles.
 - Les mots de passe MLflow doivent être distincts et contenir au moins 24 caractères; générez-en un par compte avec `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Ne copiez pas ces secrets dans Git.
 - SeaweedFS charge une configuration S3 dédiée au démarrage : Data Agent a lecture/écriture/liste sur `mlops-datasets`, Serving a un accès en lecture seule à `mlflow-artifacts`, et MLflow peut lire/écrire uniquement dans ce bucket. Training et Validation passent par le proxy d'artefacts MLflow et ne reçoivent pas de credentials S3. La clé admin n'est fournie qu'au conteneur SeaweedFS. Les credentials par composant sont obligatoires, uniques, et aucun identifiant global de secours n'est accepté.
 - Le port MLflow et le stockage S3 utilisent HTTP pour la démonstration locale. Ne les exposez pas à un réseau non fiable sans TLS et gestion de secrets adaptée.
 
+## Traiter un nouveau dataset
+
+Pour la d?monstration centralis?e, ouvre **IHM > Pipeline**, choisis un CSV puis saisis `DATA_UPLOAD_API_TOKEN` depuis `.env`. Le backend v?rifie le sch?ma et la limite de taille, d?pose le fichier sous une cl? unique `incoming/` dans SeaweedFS puis d?marre automatiquement un run orchestr? sur cette cl?. L'IHM affiche le Run ID et actualise l'?tat de DataAgent, Data Quality, TrainingAgent, ValidationAgent, MLflow, du Quality Gate, de l'approbation humaine et de ReleaseAgent. Un seul pipeline peut tourner ? la fois, car les agents utilisent des chemins de sortie partag?s. En mode d'approbation humaine, le run s'arr?te ? `PENDING_APPROVAL`; le d?ploiement/release reste bloqu? jusqu'? la d?cision humaine.
+
+Le CSV doit contenir les mêmes 30 colonnes de caractéristiques que le modèle courant, ainsi que les colonnes étiquetées `target` et `diagnosis`. Les deux colonnes d'étiquette sont nécessaires : ce pipeline réentraîne et évalue un modèle; il ne traite pas des données d'inférence non étiquetées.
+
+Dépose le fichier local dans SeaweedFS avec les credentials Data Agent configurés dans `.env` :
+
+```powershell
+docker compose --profile pipeline run --build --rm pipeline python -m scripts.upload_dataset data/incoming/mon_dataset.csv --key incoming/mon_dataset.csv
+docker compose --profile pipeline run --rm -e RAW_DATASET_NAME=incoming/mon_dataset.csv pipeline
+```
+
+Place d'abord le fichier dans data/incoming. Le conteneur pipeline, connecté au réseau Docker SeaweedFS, vérifie le schéma et envoie le CSV. La seconde commande lance le run en sélectionnant cette clé S3. Le dataset est stocké dans le bucket S3_BUCKET (par défaut mlops-datasets).
+
+Ensuite, dans GitHub, ouvre **Actions > Run MLOps training pipeline > Run workflow** et saisis `incoming/mon_dataset.csv` dans le champ `dataset_key`. Le workflow récupère cet objet puis orchestre Data Quality, versionnement, entraînement, QA/robustesse et enregistrement MLflow. Si le Quality Gate passe, le candidat et ses rapports sont synchronisés vers le tableau de bord et attendent l'approbation humaine. Après approbation, le ReleaseAgent déclenche le build, le déploiement Kubernetes et la promotion MLflow. Un échec de validation bloque la release.
+
+## Exécution du pipeline depuis GitHub Actions
+
+Le workflow manuel .github/workflows/pipeline.yml exécute les tests puis pipeline.py. Il synchronise le run candidat vers l'API Serving pour l'approbation dans le tableau de bord et conserve les rapports comme artefact Actions pendant 14 jours. Déclenchement : Actions > Run MLOps training pipeline > Run workflow.
+
+Dans l'environnement GitHub mlops-pipeline, configurez les variables MLFLOW_TRACKING_URI, S3_ENDPOINT_URL et SERVING_PIPELINE_SYNC_URL. Configurez les secrets DATA_AGENT_AWS_ACCESS_KEY_ID, DATA_AGENT_AWS_SECRET_ACCESS_KEY, TRAINING_AGENT_MLFLOW_USERNAME, TRAINING_AGENT_MLFLOW_PASSWORD, VALIDATION_AGENT_MLFLOW_USERNAME, VALIDATION_AGENT_MLFLOW_PASSWORD, APPROVAL_API_TOKEN, APPROVAL_SIGNING_KEY et PIPELINE_REPORT_SYNC_TOKEN. Les deux clés de signature/synchronisation doivent avoir au moins 32 octets. Configurez le même PIPELINE_REPORT_SYNC_TOKEN dans le service Serving. L'URL de Serving doit utiliser HTTPS et être joignable depuis le runner; des adresses localhost ne fonctionnent pas sur un runner GitHub hébergé.
+
+Le pipeline produit un candidat en attente d'approbation. Après synchronisation, l'IHM peut enregistrer la décision humaine et appeler le workflow de release. Le déploiement Kubernetes exige toujours la configuration de l'environnement GitHub production, du cluster, du PVC RWX et des secrets indiqués plus bas.
+
 ## QA complémentaire et déploiement Kubernetes
 
 - Installez `requirements.txt`, puis `requirements-qa.txt` séparément pour activer Fairlearn et Evidently. La dépendance QA fixe pandas 2.2.3, nécessaire à Evidently 0.7.23; ne combinez pas les deux fichiers dans une même résolution. Une variable sensible ou un CSV de référence absent n'est jamais inventé : le rapport mentionne `NOT_EVALUATED` ou `NOT_TESTED`.
 - Générez `APPROVAL_SIGNING_KEY` comme un secret aléatoire d'au moins 32 octets et gardez-le stable; sa rotation rend les anciennes signatures d'approbation non vérifiables. Configurez-le également dans Docker Compose.
-- `k8s/serving.yaml` déploie l'API en rolling update et conserve les états/rapports sur un PVC `ReadWriteMany` (le cluster doit fournir une classe de stockage compatible). MLflow et SeaweedFS doivent être joignables aux URLs de la ConfigMap (à adapter au cluster); la Secret `mlops-serving-secrets` doit fournir les identifiants Serving, Release, le jeton et la clé de signature. Si GHCR est privé, configurez un `imagePullSecret` pour les nœuds.
+- `k8s/serving.yaml` déploie l'API en rolling update et conserve les états/rapports sur un PVC `ReadWriteMany` (le cluster doit fournir une classe de stockage compatible). MLflow et SeaweedFS doivent être joignables aux URLs de la ConfigMap (à adapter au cluster); `mlops-serving-secrets` doit fournir les identifiants Serving, les secrets d'approbation, `PIPELINE_REPORT_SYNC_TOKEN` et `GITHUB_RELEASE_TOKEN`. Les identifiants MLflow Release restent dans les secrets de l'environnement GitHub `production`, pas dans Kubernetes. Si GHCR est privé, configurez un `imagePullSecret` pour les nœuds.
+- Configurez `PIPELINE_REPORT_SYNC_TOKEN` avec la m?me valeur dans le secret Serving et dans l?environnement GitHub prot?g? `production`. Le workflow de release renvoie `COMPLETED` ou `FAILED` ? Serving pour que l?IHM confirme le r?sultat de ReleaseAgent. Si le callback ne joint pas Serving, l??tat reste `DISPATCHED`.
 - Les fichiers Kubernetes ne sont pas appliqués automatiquement sur un cluster de développement. Un administrateur crée le namespace `mlops`, applique `k8s/release-rbac.yaml` une fois et fournit au secret GitHub `KUBE_CONFIG_BASE64` un kubeconfig utilisant le compte `mlops-release-deployer`. Ce rôle est limité au namespace et aux ressources de service; le pod Serving n'a pas de token Kubernetes.
-- Le workflow `Release Serving to Kubernetes` est manuel et utilise l'environnement GitHub `production`. Configurez-y des réviseurs obligatoires et limitez les branches autorisées; cette approbation externe protège le job de déploiement. Le job attend le rollout et tente un rollback automatique en cas d'échec.
+- Configurez `GITHUB_RELEASE_TOKEN` comme fine-grained token limité à ce dépôt avec `Actions: write`, ainsi que `GITHUB_RELEASE_REPOSITORY`, `GITHUB_RELEASE_REF` et `GITHUB_RELEASE_WORKFLOW` dans le service Serving. L'approbation humaine signée déclenche le workflow `workflow_dispatch`.
+- Le workflow utilise l'environnement GitHub `production`; configurez-y des réviseurs obligatoires et limitez les branches autorisées. Ajoutez-y `KUBE_CONFIG_BASE64` et `RELEASE_AGENT_MLFLOW_USERNAME` / `RELEASE_AGENT_MLFLOW_PASSWORD`. Le kubeconfig doit utiliser l'identité limitée de `k8s/release-rbac.yaml`, qui permet le port-forward MLflow mais n'autorise pas la lecture des Secrets ni la création de Jobs.
 - La configuration réelle du cluster, la disponibilité des endpoints MLflow/SeaweedFS et l'approbation d'un réviseur GitHub restent à fournir; aucun déploiement de production n'est attesté sans ces éléments.
 
 ## Comparaison agentique / classique

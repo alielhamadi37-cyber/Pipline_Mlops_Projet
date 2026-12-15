@@ -1,0 +1,26 @@
+FROM python:3.12-slim
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+COPY requirements.txt requirements-qa.txt ./
+RUN python - <<'PY'
+from pathlib import Path
+lines = Path("requirements.txt").read_text(encoding="utf-16").splitlines()
+filtered = [line for line in lines if not line.lower().startswith("pywin32==")]
+Path("/tmp/requirements-pipeline.txt").write_text("\n".join(filtered), encoding="utf-8")
+PY
+RUN python -m pip install --no-cache-dir --timeout 120 --retries 10 -r /tmp/requirements-pipeline.txt \
+    && python -m pip install --no-cache-dir --timeout 120 --retries 10 -r requirements-qa.txt
+
+COPY config.py pipeline.py ./
+COPY pipeline_api.py ./
+COPY agents ./agents
+COPY orchestration ./orchestration
+COPY scripts ./scripts
+COPY serving/__init__.py ./serving/__init__.py
+COPY serving/schemas.py ./serving/schemas.py
+
+CMD ["uvicorn", "pipeline_api:app", "--host", "0.0.0.0", "--port", "8001"]

@@ -37,6 +37,15 @@ services:
       dockerfile: Dockerfile.mlflow
     container_name: mlops-mlflow
     working_dir: /mlflow
+    command:
+      - sh
+      - -c
+      - >-
+        exec mlflow server --host 0.0.0.0 --port 5000 --workers 1
+        --backend-store-uri sqlite:////mlflow/mlflow.db
+        --artifacts-destination "s3://${MLFLOW_ARTIFACTS_BUCKET:-mlflow-artifacts}"
+        --allowed-hosts mlflow:5000,mlops-mlflow:5000,localhost:5000,127.0.0.1:5000
+        --app-name basic-auth
     ports:
       - "5000:5000"
     environment:
@@ -113,10 +122,13 @@ services:
       MLFLOW_MODEL_ALIAS: ${MLFLOW_MODEL_ALIAS:-champion}
       SERVING_MLFLOW_USERNAME: ${SERVING_MLFLOW_USERNAME:?Set SERVING_MLFLOW_USERNAME in .env}
       SERVING_MLFLOW_PASSWORD: ${SERVING_MLFLOW_PASSWORD:?Set SERVING_MLFLOW_PASSWORD in .env}
-      RELEASE_AGENT_MLFLOW_USERNAME: ${RELEASE_AGENT_MLFLOW_USERNAME:?Set RELEASE_AGENT_MLFLOW_USERNAME in .env}
-      RELEASE_AGENT_MLFLOW_PASSWORD: ${RELEASE_AGENT_MLFLOW_PASSWORD:?Set RELEASE_AGENT_MLFLOW_PASSWORD in .env}
       APPROVAL_API_TOKEN: ${APPROVAL_API_TOKEN:-}
       APPROVAL_SIGNING_KEY: ${APPROVAL_SIGNING_KEY:-}
+      PIPELINE_REPORT_SYNC_TOKEN: ${PIPELINE_REPORT_SYNC_TOKEN:-}
+      GITHUB_RELEASE_TOKEN: ${GITHUB_RELEASE_TOKEN:-}
+      GITHUB_RELEASE_REPOSITORY: ${GITHUB_RELEASE_REPOSITORY:-}
+      GITHUB_RELEASE_REF: ${GITHUB_RELEASE_REF:-main}
+      GITHUB_RELEASE_WORKFLOW: ${GITHUB_RELEASE_WORKFLOW:-release.yml}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
       MODEL_LOCAL_PATH: /app/models/random_forest.joblib
       HUMAN_APPROVAL_REQUIRED: ${HUMAN_APPROVAL_REQUIRED:-true}
@@ -139,15 +151,124 @@ services:
       start_period: 30s
     restart: unless-stopped
 
+  pipeline-api:
+    build:
+      context: .
+      dockerfile: Dockerfile.pipeline
+    container_name: mlops-pipeline-api
+    working_dir: /app
+    environment:
+      S3_ENDPOINT_URL: http://seaweedfs:8333
+      S3_BUCKET: ${S3_BUCKET:-mlops-datasets}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+      DATA_AGENT_AWS_ACCESS_KEY_ID: ${DATA_AGENT_AWS_ACCESS_KEY_ID:?Set DATA_AGENT_AWS_ACCESS_KEY_ID in .env}
+      DATA_AGENT_AWS_SECRET_ACCESS_KEY: ${DATA_AGENT_AWS_SECRET_ACCESS_KEY:?Set DATA_AGENT_AWS_SECRET_ACCESS_KEY in .env}
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_EXPERIMENT_NAME: ${MLFLOW_EXPERIMENT_NAME:-Breast_Cancer_Classification}
+      MLFLOW_MODEL_NAME: ${MLFLOW_MODEL_NAME:-BreastCancerRandomForest}
+      MLFLOW_MODEL_ALIAS: ${MLFLOW_MODEL_ALIAS:-champion}
+      TRAINING_AGENT_MLFLOW_USERNAME: ${TRAINING_AGENT_MLFLOW_USERNAME:?Set TRAINING_AGENT_MLFLOW_USERNAME in .env}
+      TRAINING_AGENT_MLFLOW_PASSWORD: ${TRAINING_AGENT_MLFLOW_PASSWORD:?Set TRAINING_AGENT_MLFLOW_PASSWORD in .env}
+      VALIDATION_AGENT_MLFLOW_USERNAME: ${VALIDATION_AGENT_MLFLOW_USERNAME:?Set VALIDATION_AGENT_MLFLOW_USERNAME in .env}
+      VALIDATION_AGENT_MLFLOW_PASSWORD: ${VALIDATION_AGENT_MLFLOW_PASSWORD:?Set VALIDATION_AGENT_MLFLOW_PASSWORD in .env}
+      HUMAN_APPROVAL_REQUIRED: ${HUMAN_APPROVAL_REQUIRED:-true}
+      APPROVAL_API_TOKEN: ${APPROVAL_API_TOKEN:?Set APPROVAL_API_TOKEN in .env}
+      APPROVAL_SIGNING_KEY: ${APPROVAL_SIGNING_KEY:?Set APPROVAL_SIGNING_KEY in .env}
+      RAW_DATASET_NAME: ${RAW_DATASET_NAME:-breast_cancer.csv}
+      PIPELINE_AUTHOR: ${PIPELINE_AUTHOR:-}
+      MODEL_N_ESTIMATORS: ${MODEL_N_ESTIMATORS:-100}
+      MODEL_MAX_DEPTH: ${MODEL_MAX_DEPTH:-5}
+      MODEL_RANDOM_STATE: ${MODEL_RANDOM_STATE:-42}
+      MODEL_TEST_SIZE: ${MODEL_TEST_SIZE:-0.2}
+      FAIRNESS_REQUIRED: ${FAIRNESS_REQUIRED:-false}
+      FAIRNESS_SENSITIVE_FEATURE: ${FAIRNESS_SENSITIVE_FEATURE:-}
+      DRIFT_REFERENCE_DATA_PATH: ${DRIFT_REFERENCE_DATA_PATH:-}
+      DRIFT_REQUIRED: ${DRIFT_REQUIRED:-false}
+      DATA_UPLOAD_API_TOKEN: ${DATA_UPLOAD_API_TOKEN:?Set DATA_UPLOAD_API_TOKEN in .env}
+      DATA_UPLOAD_MAX_BYTES: ${DATA_UPLOAD_MAX_BYTES:-52428800}
+      GITHUB_RELEASE_TOKEN: ${GITHUB_RELEASE_TOKEN:-}
+      GITHUB_RELEASE_REPOSITORY: ${GITHUB_RELEASE_REPOSITORY:-}
+      GITHUB_RELEASE_REF: ${GITHUB_RELEASE_REF:-main}
+      GITHUB_RELEASE_WORKFLOW: ${GITHUB_RELEASE_WORKFLOW:-release.yml}
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+      - ./reports:/app/reports
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+      mlflow-auth-bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  pipeline:
+    profiles:
+      - pipeline
+    build:
+      context: .
+      dockerfile: Dockerfile.pipeline
+    working_dir: /app
+    command: ["python", "pipeline.py"]
+    environment:
+      S3_ENDPOINT_URL: "http://seaweedfs:8333"
+      S3_BUCKET: "${S3_BUCKET:-mlops-datasets}"
+      AWS_DEFAULT_REGION: "${AWS_DEFAULT_REGION:-us-east-1}"
+      DATA_AGENT_AWS_ACCESS_KEY_ID: "${DATA_AGENT_AWS_ACCESS_KEY_ID:?Set DATA_AGENT_AWS_ACCESS_KEY_ID in .env}"
+      DATA_AGENT_AWS_SECRET_ACCESS_KEY: "${DATA_AGENT_AWS_SECRET_ACCESS_KEY:?Set DATA_AGENT_AWS_SECRET_ACCESS_KEY in .env}"
+      MLFLOW_TRACKING_URI: "http://mlflow:5000"
+      MLFLOW_EXPERIMENT_NAME: "${MLFLOW_EXPERIMENT_NAME:-Breast_Cancer_Classification}"
+      MLFLOW_MODEL_NAME: "${MLFLOW_MODEL_NAME:-BreastCancerRandomForest}"
+      MLFLOW_MODEL_ALIAS: "${MLFLOW_MODEL_ALIAS:-champion}"
+      TRAINING_AGENT_MLFLOW_USERNAME: "${TRAINING_AGENT_MLFLOW_USERNAME:?Set TRAINING_AGENT_MLFLOW_USERNAME in .env}"
+      TRAINING_AGENT_MLFLOW_PASSWORD: "${TRAINING_AGENT_MLFLOW_PASSWORD:?Set TRAINING_AGENT_MLFLOW_PASSWORD in .env}"
+      VALIDATION_AGENT_MLFLOW_USERNAME: "${VALIDATION_AGENT_MLFLOW_USERNAME:?Set VALIDATION_AGENT_MLFLOW_USERNAME in .env}"
+      VALIDATION_AGENT_MLFLOW_PASSWORD: "${VALIDATION_AGENT_MLFLOW_PASSWORD:?Set VALIDATION_AGENT_MLFLOW_PASSWORD in .env}"
+      HUMAN_APPROVAL_REQUIRED: "${HUMAN_APPROVAL_REQUIRED:-true}"
+      APPROVAL_API_TOKEN: "${APPROVAL_API_TOKEN:?Set APPROVAL_API_TOKEN in .env}"
+      APPROVAL_SIGNING_KEY: "${APPROVAL_SIGNING_KEY:?Set APPROVAL_SIGNING_KEY in .env}"
+      RAW_DATASET_NAME: "${RAW_DATASET_NAME:-breast_cancer.csv}"
+      PIPELINE_AUTHOR: "${PIPELINE_AUTHOR:-}"
+      MODEL_N_ESTIMATORS: "${MODEL_N_ESTIMATORS:-100}"
+      MODEL_MAX_DEPTH: "${MODEL_MAX_DEPTH:-5}"
+      MODEL_RANDOM_STATE: "${MODEL_RANDOM_STATE:-42}"
+      MODEL_TEST_SIZE: "${MODEL_TEST_SIZE:-0.2}"
+      FAIRNESS_REQUIRED: "${FAIRNESS_REQUIRED:-false}"
+      FAIRNESS_SENSITIVE_FEATURE: "${FAIRNESS_SENSITIVE_FEATURE:-}"
+      DRIFT_REFERENCE_DATA_PATH: "${DRIFT_REFERENCE_DATA_PATH:-}"
+      DRIFT_REQUIRED: "${DRIFT_REQUIRED:-false}"
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+      - ./reports:/app/reports
+      - ./pipeline.log:/app/pipeline.log
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+      mlflow-auth-bootstrap:
+        condition: service_completed_successfully
+    restart: "no"
+
   frontend:
     build:
       context: ./Frontend
       dockerfile: Dockerfile
     container_name: mlops-frontend
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       serving:
+        condition: service_healthy
+      pipeline-api:
         condition: service_healthy
     restart: unless-stopped
 

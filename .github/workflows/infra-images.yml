@@ -1,0 +1,41 @@
+name: Build infrastructure images
+
+# Builds the MLflow server image (Dockerfile.mlflow) used by k8s/mlflow.yaml.
+# Run it once before k8s/setup-cluster.ps1, and again when the MLflow auth files change.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, feature/phase2]
+    paths:
+      - Dockerfile.mlflow
+      - security/mlflow-basic-auth.ini
+      - security/mlflow_alias_auth.py
+      - scripts/bootstrap_mlflow_auth.py
+      - .github/workflows/infra-images.yml
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  mlflow:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set image name
+        id: image
+        shell: bash
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}/mlflow" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.mlflow
+          push: true
+          tags: |
+            ${{ steps.image.outputs.name }}:latest
+            ${{ steps.image.outputs.name }}:${{ github.sha }}

@@ -235,11 +235,28 @@ class Settings:
     human_approval_required: bool = field(
         default_factory=lambda: _get_bool("HUMAN_APPROVAL_REQUIRED", True)
     )
+    pipeline_report_sync_token: Optional[str] = field(
+        default_factory=lambda: _get_optional_str("PIPELINE_REPORT_SYNC_TOKEN")
+    )
     approval_api_token: Optional[str] = field(
         default_factory=lambda: _get_optional_str("APPROVAL_API_TOKEN")
     )
     approval_signing_key: Optional[str] = field(
         default_factory=lambda: _get_optional_str("APPROVAL_SIGNING_KEY")
+    )
+    github_release_token: Optional[str] = field(
+        default_factory=lambda: _get_optional_str("GITHUB_RELEASE_TOKEN")
+    )
+    github_release_repository: Optional[str] = field(
+        default_factory=lambda: _get_optional_str("GITHUB_RELEASE_REPOSITORY")
+    )
+    github_release_ref: str = field(
+        default_factory=lambda: os.getenv("GITHUB_RELEASE_REF", "main").strip()
+    )
+    github_release_workflow: str = field(
+        default_factory=lambda: os.getenv(
+            "GITHUB_RELEASE_WORKFLOW", "release.yml"
+        ).strip()
     )
 
     # MLflow Tracking & Model Registry
@@ -258,6 +275,9 @@ class Settings:
     )
     mlflow_model_alias: str = field(
         default_factory=lambda: os.getenv("MLFLOW_MODEL_ALIAS", "champion")
+    )
+    mlflow_model_version: Optional[str] = field(
+        default_factory=lambda: _get_optional_str("MLFLOW_MODEL_VERSION")
     )
 
     # Serving FastAPI & CORS
