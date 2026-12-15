@@ -64,8 +64,16 @@ jobs:
 
   deploy:
     needs: build
-    runs-on: ubuntu-latest
+    # The cluster API (kind/minikube/Docker Desktop) listens on 127.0.0.1 of the
+    # machine that hosts it, which GitHub-hosted runners cannot reach. Run this
+    # job on a self-hosted runner installed on that machine, with the label
+    # "mlops-k8s" (Settings > Actions > Runners > New self-hosted runner).
+    runs-on: [self-hosted, mlops-k8s]
+    timeout-minutes: 30
     environment: production
+    defaults:
+      run:
+        shell: bash
     concurrency:
       group: mlops-serving-production
       cancel-in-progress: false
@@ -84,14 +92,39 @@ jobs:
             echo "::error::Configure KUBE_CONFIG_BASE64 in the protected production environment."
             exit 1
           fi
-          mkdir -p "$HOME/.kube"
-          printf '%s' "$KUBE_CONFIG_BASE64" | base64 --decode > "$HOME/.kube/config"
-          chmod 600 "$HOME/.kube/config"
+          # Write to a job-private file: on a self-hosted runner, $HOME/.kube/config
+          # is the machine owner's own kubeconfig and must not be overwritten.
+          kubeconfig="$RUNNER_TEMP/kubeconfig"
+          printf '%s' "$KUBE_CONFIG_BASE64" | base64 --decode > "$kubeconfig"
+          chmod 600 "$kubeconfig"
+          echo "KUBECONFIG=$kubeconfig" >> "$GITHUB_ENV"
+      - name: Check cluster connectivity
+        run: |
+          server="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
+          echo "Kubernetes API server: $server"
+          if ! kubectl version --request-timeout=15s >/dev/null 2>&1; then
+            kubectl version --request-timeout=15s || true
+            echo "::error::Cannot reach the Kubernetes API at $server from runner '$RUNNER_NAME'. Is the cluster running on this machine, and does KUBE_CONFIG_BASE64 point to it?"
+            exit 1
+          fi
+          kubectl get namespace mlops >/dev/null || {
+            echo "::error::Namespace 'mlops' is missing or not readable with these credentials."
+            exit 1
+          }
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install MLflow client
-        run: python -m pip install "mlflow==3.18.0"
+        # Isolated venv so the self-hosted machine's own Python is untouched.
+        run: |
+          python -m venv "$RUNNER_TEMP/release-venv"
+          if [[ -x "$RUNNER_TEMP/release-venv/bin/python" ]]; then
+            venv_bin="$RUNNER_TEMP/release-venv/bin"
+          else
+            venv_bin="$RUNNER_TEMP/release-venv/Scripts"
+          fi
+          "$venv_bin/python" -m pip install --quiet "mlflow==3.18.0"
+          echo "$venv_bin" >> "$GITHUB_PATH"
       - name: Apply serving resources
         env:
           IMAGE: ${{ needs.build.outputs.image }}
@@ -119,7 +152,7 @@ jobs:
         env:
           RUN_ID: ${{ inputs.run_id }}
           MODEL_VERSION: ${{ inputs.model_version }}
-          MLFLOW_TRACKING_URI: http://127.0.0.1:5000
+          MLFLOW_TRACKING_URI: http://127.0.0.1:15000
           RELEASE_AGENT_MLFLOW_USERNAME: ${{ secrets.RELEASE_AGENT_MLFLOW_USERNAME }}
           RELEASE_AGENT_MLFLOW_PASSWORD: ${{ secrets.RELEASE_AGENT_MLFLOW_PASSWORD }}
         run: |
@@ -145,7 +178,7 @@ jobs:
           deployment_started=true
           kubectl rollout status deployment/mlops-serving --namespace mlops --timeout=180s
 
-          kubectl port-forward service/mlflow 5000:5000 --namespace mlops \
+          kubectl port-forward service/mlflow 15000:5000 --namespace mlops \
             > "$RUNNER_TEMP/mlflow-port-forward.log" 2>&1 &
           port_forward_pid=$!
           mlflow_ready=false
@@ -155,7 +188,7 @@ jobs:
               echo "::error::MLflow port-forward exited before becoming ready."
               exit 1
             fi
-            if curl --silent --fail http://127.0.0.1:5000/health >/dev/null; then
+            if curl --silent --fail http://127.0.0.1:15000/health >/dev/null; then
               mlflow_ready=true
               break
             fi
@@ -185,6 +218,10 @@ jobs:
           PIPELINE_REPORT_SYNC_TOKEN: ${{ secrets.PIPELINE_REPORT_SYNC_TOKEN }}
         run: |
           set -Eeuo pipefail
+          if [[ -z "${KUBECONFIG:-}" ]]; then
+            echo "::warning::No cluster credentials were configured; skipping the IHM callback."
+            exit 0
+          fi
           if [[ -z "$PIPELINE_REPORT_SYNC_TOKEN" ]]; then
             echo "::warning::PIPELINE_REPORT_SYNC_TOKEN is missing; the release result cannot be reflected in the IHM."
             exit 0
@@ -193,7 +230,7 @@ jobs:
           if [[ "$RELEASE_OUTCOME" != "success" ]]; then
             release_status=FAILED
           fi
-          kubectl port-forward service/mlops-serving 8000:8000 --namespace mlops \
+          kubectl port-forward service/mlops-serving 18000:8000 --namespace mlops \
             > "$RUNNER_TEMP/serving-port-forward.log" 2>&1 &
           port_forward_pid=$!
           cleanup() {
@@ -207,7 +244,7 @@ jobs:
               cat "$RUNNER_TEMP/serving-port-forward.log"
               break
             fi
-            if curl --silent --fail http://127.0.0.1:8000/health >/dev/null; then
+            if curl --silent --fail http://127.0.0.1:18000/health >/dev/null; then
               ready=true
               break
             fi
@@ -230,7 +267,7 @@ jobs:
           }), encoding="utf-8")
           PY
           curl --silent --show-error --fail \
-            -X POST "http://127.0.0.1:8000/internal/pipeline-runs/$RUN_ID/release-status" \
+            -X POST "http://127.0.0.1:18000/internal/pipeline-runs/$RUN_ID/release-status" \
             -H "Authorization: Bearer $PIPELINE_REPORT_SYNC_TOKEN" \
             -H "Content-Type: application/json" \
             --data-binary "@$RUNNER_TEMP/release-status.json" || \
