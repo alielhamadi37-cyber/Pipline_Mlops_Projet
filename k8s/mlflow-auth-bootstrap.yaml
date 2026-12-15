@@ -17,6 +17,7 @@ spec:
       containers:
         - name: bootstrap
           image: ghcr.io/OWNER/REPOSITORY/mlflow:latest
+          imagePullPolicy: IfNotPresent   # reuse the image already pulled for MLflow
           command: ["python", "/usr/local/bin/bootstrap_mlflow_auth.py"]
           env:
             - name: MLFLOW_TRACKING_URI
