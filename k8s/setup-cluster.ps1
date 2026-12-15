@@ -140,7 +140,8 @@ Invoke-Kubectl rollout status deployment/seaweedfs --namespace mlops --timeout=3
     kubectl apply -f - | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "Could not apply k8s/mlflow.yaml" }
 Write-Host "== Waiting for MLflow..."
-Invoke-Kubectl rollout status deployment/mlflow --namespace mlops --timeout=300s
+# First start on a fresh cluster = image pull (~300 MB) + DB migrations: allow 15 min.
+Invoke-Kubectl rollout status deployment/mlflow --namespace mlops --timeout=900s
 
 & kubectl delete job mlflow-auth-bootstrap --namespace mlops --ignore-not-found | Out-Host
 (Get-Content k8s/mlflow-auth-bootstrap.yaml -Raw).Replace("ghcr.io/OWNER/REPOSITORY", $ImageRepository) |
