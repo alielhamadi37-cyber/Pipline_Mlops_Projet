@@ -84,7 +84,8 @@ spec:
       containers:
         - name: serving
           image: ghcr.io/OWNER/REPOSITORY/serving:latest
-          imagePullPolicy: Always
+          # Safe because release.yml always deploys an immutable commit SHA tag.
+          imagePullPolicy: IfNotPresent
 
           ports:
             - name: http

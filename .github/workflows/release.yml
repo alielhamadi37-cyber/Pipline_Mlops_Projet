@@ -47,13 +47,16 @@ jobs:
       - name: Set image name
         id: image
         shell: bash
-        run: echo "ref=ghcr.io/${GITHUB_REPOSITORY,,}/serving:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "ref=ghcr.io/${GITHUB_REPOSITORY,,}/serving:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "cache=ghcr.io/${GITHUB_REPOSITORY,,}/serving:buildcache" >> "$GITHUB_OUTPUT"
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
       - name: Build and push serving image
         uses: docker/build-push-action@v6
         with:
@@ -61,6 +64,10 @@ jobs:
           file: Dockerfile.serving
           push: true
           tags: ${{ steps.image.outputs.ref }}
+          # Unchanged layers keep the same digest, so the cluster only downloads
+          # what changed. "buildcache" is never deployed: Serving uses the SHA tag.
+          cache-from: type=registry,ref=${{ steps.image.outputs.cache }}
+          cache-to: type=registry,ref=${{ steps.image.outputs.cache }},mode=max,ignore-error=true
 
   deploy:
     needs: build
@@ -109,15 +116,29 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install MLflow client
-        # Isolated venv so the self-hosted machine's own Python is untouched.
+        # Isolated venv so the self-hosted machine's own Python is untouched. Kept
+        # between releases; rebuilt when Python or requirements-release.txt changes,
+        # after an interrupted install, or when the client no longer starts.
         run: |
-          python -m venv "$RT/release-venv"
-          if [[ -x "$RT/release-venv/bin/python" ]]; then
-            venv_bin="$RT/release-venv/bin"
+          key="$({ python --version; tr -d '\r' < requirements-release.txt; } | sha256sum | cut -c1-16)"
+          cache="$(cygpath -m "$RUNNER_TOOL_CACHE" 2>/dev/null || echo "$RUNNER_TOOL_CACHE")"
+          venv="$cache/mlops-release-venv-$key"
+          check_client() {
+            venv_bin="$venv/Scripts"
+            if [[ -d "$venv/bin" ]]; then venv_bin="$venv/bin"; fi
+            "$venv_bin/python" -c "import mlflow; mlflow.MlflowClient('http://127.0.0.1:9'); print('MLflow client', mlflow.__version__)"
+          }
+          if [[ -f "$venv/.ready" ]] && check_client; then
+            echo "Reusing the release environment $key."
           else
-            venv_bin="$RT/release-venv/Scripts"
+            rm -f "$venv/.ready"
+            python -m venv --clear "$venv"
+            venv_bin="$venv/Scripts"
+            if [[ -d "$venv/bin" ]]; then venv_bin="$venv/bin"; fi
+            "$venv_bin/python" -m pip install --quiet -r requirements-release.txt
+            check_client
+            touch "$venv/.ready"
           fi
-          "$venv_bin/python" -m pip install --quiet "mlflow==3.18.0"
           echo "$venv_bin" >> "$GITHUB_PATH"
       - name: Render serving manifest
         env:
@@ -148,6 +169,32 @@ jobs:
             echo "::error::MLflow is not deployed in namespace 'mlops'. Run k8s/setup-cluster.ps1 first (see k8s/README.md)."
             exit 1
           }
+      - name: Download Serving image to the cluster
+        # Before the alias or the Deployment changes: a slow or broken download is
+        # retried here instead of using up the rollout time limit.
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+        run: |
+          node="$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')"
+          if ! docker inspect "$node" >/dev/null 2>&1; then
+            echo "::warning::Node $node is not a local container; Kubernetes will download the image during the rollout."
+            exit 0
+          fi
+          started="$(date +%s%3N)"
+          for attempt in {1..5}; do
+            if MSYS_NO_PATHCONV=1 timeout 180 docker exec "$node" crictl pull "$IMAGE"; then
+              printf 'Image download from GHCR\t%s\n' "$(( $(date +%s%3N) - started ))" > "$RT/release-timings.tsv" || true
+              exit 0
+            fi
+            echo "::warning::Serving image download: attempt $attempt failed."
+            sleep 5
+          done
+          if kubectl get secret ghcr-pull --namespace mlops >/dev/null 2>&1; then
+            echo "::warning::Private package: Kubernetes will download the image with ghcr-pull during the rollout."
+            exit 0
+          fi
+          echo "::error::The Serving image could not be downloaded. Nothing was changed in the cluster."
+          exit 1
       - name: Promote approved model and roll out Serving
         id: rollout
         env:
@@ -162,10 +209,20 @@ jobs:
           deployment_applied=false
           port_forward_pid=""
           state_file="$RT/previous-alias-version"
+          last_mark="$(date +%s%3N)"
+          # Measuring must never make a release fail.
+          mark() {
+            now="$(date +%s%3N)"
+            printf '%s\t%s\n' "$1" "$((now - last_mark))" >> "$RT/release-timings.tsv" || true
+            echo "[timing] $1: $((now - last_mark)) ms"
+            last_mark="$now"
+          }
           rollback_on_failure() {
             status=$?
             if [[ "$status" -ne 0 ]]; then
               if [[ "$deployment_applied" == true ]]; then
+                kubectl get events --namespace mlops --field-selector type=Warning \
+                  --sort-by=.lastTimestamp | tail -n 10 || true
                 echo "::error::Release failed; restoring the previous Serving revision."
                 kubectl rollout undo deployment/mlops-serving --namespace mlops || \
                   echo "::error::No previous Serving revision to restore (first release?)."
@@ -226,6 +283,8 @@ jobs:
             exit 1
           fi
 
+          mark "MLflow port-forward ready"
+
           # Serving loads models:/<name>@champion at startup, so the alias must
           # point to the approved version before the new pods start.
           APPROVED_PIPELINE_RUN_ID="$RUN_ID" \
@@ -233,13 +292,16 @@ jobs:
             PROMOTION_STATE_FILE="$state_file" \
             python scripts/promote_mlflow_model.py
           alias_promoted=true
+          mark "Model check and champion alias"
 
           kubectl apply --namespace mlops -f "$RT/serving.yaml"
           deployment_applied=true
+          mark "Kubernetes manifest applied"
           kubectl rollout status deployment/mlops-serving --namespace mlops --timeout=300s
 
           alias_promoted=false
           deployment_applied=false
+          mark "Rollout until the new pod is ready"
           echo "Approved run $RUN_ID deployed; MLflow alias promoted to version $MODEL_VERSION."
       - name: Report ReleaseAgent completion to Serving
         if: always()
@@ -303,3 +365,11 @@ jobs:
             -H "Content-Type: application/json" \
             --data-binary "@$RT/release-status.json" || \
             echo "::warning::Serving did not accept the release status callback; the IHM will retain DISPATCHED status."
+      - name: Report release timings
+        if: always()
+        continue-on-error: true
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          [[ -n "${RT:-}" ]] || exit 0
+          python scripts/report_release_timings.py "$RT/release-timings.tsv" "$RUN_ID"
